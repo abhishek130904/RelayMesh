@@ -62,14 +62,7 @@ async function buildServer() {
   }
 
   app.io.on("connection", async (socket: Socket) => {
-    const incResult = await publisher.incr(CONNECTION_COUNT_KEY);
-
     connectedClients++;
-
-    await publisher.publish(
-      CONNECTION_COUNT_UPDATED_CHANNEL,
-      String(incResult)
-    );
 
     socket.on(NEW_MESSAGE_CHANNEL, async (payload?: { message?: string }) => {
       const message = payload?.message;
@@ -90,6 +83,13 @@ async function buildServer() {
         String(decrResult)
       );
     });
+
+    const incResult = await publisher.incr(CONNECTION_COUNT_KEY);
+
+    await publisher.publish(
+      CONNECTION_COUNT_UPDATED_CHANNEL,
+      String(incResult)
+    );
   });
 
   subscriber.subscribe(

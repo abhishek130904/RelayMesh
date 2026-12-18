@@ -1,0 +1,431 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { io, type Socket } from "socket.io-client";
+import {
+  AlertTriangle,
+  Hash,
+  Moon,
+  Radio,
+  RefreshCw,
+  SlidersHorizontal,
+  Sun,
+  Trash2,
+  Users,
+  X,
+} from "lucide-react";
+import { cn } from "cn";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { ChatComposer } from "@/components/chat/chat-composer";
+import { MessageList } from "@/components/chat/message-list";
+import { ServerSidebar } from "@/components/chat/server-sidebar";
+import {
+  getStatusMeta,
+  normalizeServerUrl,
+} from "@/components/chat/status-helpers";
+import {
+  CONNECTION_COUNT_UPDATED_CHANNEL,
+  NEW_MESSAGE_CHANNEL,
+  type ChatMessage,
+  type ConnectionCountPayload,
+  type ConnectionStatus,
+  type HealthcheckState,
+  type ServerMessagePayload,
+} from "@/types/chat";
+
+const DEFAULT_SOCKET_URL = normalizeServerUrl(
+  process.env.NEXT_PUBLIC_SOCKET_URL || "http://localhost:3001"
+);
+
+async function probeHealthcheck(
+  endpoint: string,
+  signal?: AbortSignal
+): Promise<HealthcheckState> {
+  try {
+    const response = await fetch(`${endpoint}/healthcheck`, { signal });
+    if (!response.ok) {
+      return {
+        state: "error",
+        detail: `HTTP ${response.status}`,
+      };
+    }
+    const data = (await response.json()) as { status?: string; port?: number };
+    return {
+      state: "ok",
+      port: data.port,
+    };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      return { state: "idle" };
+    }
+    return {
+      state: "error",
+      detail: "Server unreachable",
+    };
+  }
+}
+
+export function ChatRoom() {
+  const [endpoint, setEndpoint] = useState(DEFAULT_SOCKET_URL);
+  const [reconnectSeq, setReconnectSeq] = useState(0);
+  const [status, setStatus] = useState<ConnectionStatus>("connecting");
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [socketId, setSocketId] = useState<string | null>(null);
+  const [transport, setTransport] = useState<string | null>(null);
+  const [connectionCount, setConnectionCount] = useState(0);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [healthcheck, setHealthcheck] = useState<HealthcheckState>({
+    state: "idle",
+  });
+  const [isDark, setIsDark] = useState(true);
+  const [showMobilePanel, setShowMobilePanel] = useState(false);
+
+  const socketRef = useRef<Socket | null>(null);
+  const pendingSelfRef = useRef<string[]>([]);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", isDark);
+  }, [isDark]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+
+    void probeHealthcheck(endpoint, controller.signal).then((result) => {
+      if (!controller.signal.aborted) {
+        setHealthcheck(result);
+      }
+    });
+
+    const socket = io(endpoint, {
+      transports: ["websocket", "polling"],
+      reconnectionAttempts: 10,
+      reconnectionDelay: 1000,
+    });
+
+    socketRef.current = socket;
+
+    const handleUpgrade = (nextTransport: { name: string }) => {
+      setTransport(nextTransport.name);
+    };
+
+    socket.on("connect", () => {
+      setStatus("connected");
+      setErrorMessage(null);
+      setSocketId(socket.id ?? null);
+      setTransport(socket.io.engine.transport.name);
+      socket.io.engine.on("upgrade", handleUpgrade);
+    });
+
+    socket.on("disconnect", (reason) => {
+      setStatus("disconnected");
+      setSocketId(null);
+      setTransport(null);
+      if (reason === "io server disconnect") {
+        setErrorMessage("Disconnected by server.");
+      }
+    });
+
+    socket.on("connect_error", (err) => {
+      setStatus("error");
+      setSocketId(null);
+      setTransport(null);
+      setErrorMessage(err.message || `Cannot connect to ${endpoint}`);
+    });
+
+    socket.on(
+      CONNECTION_COUNT_UPDATED_CHANNEL,
+      (payload?: ConnectionCountPayload) => {
+        const parsed = Number(payload?.count ?? 0);
+        setConnectionCount(Number.isFinite(parsed) ? Math.max(0, parsed) : 0);
+      }
+    );
+
+    socket.on(NEW_MESSAGE_CHANNEL, (payload?: ServerMessagePayload) => {
+      if (!payload || typeof payload.message !== "string") {
+        return;
+      }
+
+      const pendingIdx = pendingSelfRef.current.indexOf(payload.message);
+      const isSelf = pendingIdx !== -1;
+      if (isSelf) {
+        pendingSelfRef.current.splice(pendingIdx, 1);
+      }
+
+      setMessages((prev) => {
+        if (prev.some((item) => item.id === payload.id)) {
+          return prev;
+        }
+        return [
+          ...prev,
+          {
+            id: payload.id || crypto.randomUUID(),
+            message: payload.message,
+            createdAt: payload.createdAt || new Date().toISOString(),
+            port: Number(payload.port) || 0,
+            isSelf,
+          },
+        ];
+      });
+    });
+
+    return () => {
+      controller.abort();
+      socket.io.engine.off("upgrade", handleUpgrade);
+      socket.removeAllListeners();
+      socket.disconnect();
+      socketRef.current = null;
+    };
+  }, [endpoint, reconnectSeq]);
+
+  const portCounts = useMemo(() => {
+    const counts: Record<number, number> = {};
+    for (const item of messages) {
+      if (item.port > 0) {
+        counts[item.port] = (counts[item.port] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [messages]);
+
+  const handleSelectEndpoint = useCallback(
+    (nextUrl: string) => {
+      const normalized = normalizeServerUrl(nextUrl);
+      pendingSelfRef.current = [];
+      setStatus("connecting");
+      setErrorMessage(null);
+      setSocketId(null);
+      setTransport(null);
+      setConnectionCount(0);
+      setHealthcheck({ state: "checking" });
+      if (normalized === endpoint) {
+        setReconnectSeq((seq) => seq + 1);
+      } else {
+        setEndpoint(normalized);
+      }
+      setShowMobilePanel(false);
+    },
+    [endpoint]
+  );
+
+  const handleReconnect = useCallback(() => {
+    setStatus("connecting");
+    setErrorMessage(null);
+    setHealthcheck({ state: "checking" });
+    setReconnectSeq((seq) => seq + 1);
+  }, []);
+
+  const handleCheckHealth = useCallback(() => {
+    setHealthcheck({ state: "checking" });
+    void probeHealthcheck(endpoint).then((result) => {
+      setHealthcheck(result);
+    });
+  }, [endpoint]);
+
+  const handleSendMessage = useCallback((text: string): boolean => {
+    const socket = socketRef.current;
+    if (!socket || !socket.connected) {
+      return false;
+    }
+
+    if (pendingSelfRef.current.length > 50) {
+      pendingSelfRef.current.shift();
+    }
+    pendingSelfRef.current.push(text);
+    socket.emit(NEW_MESSAGE_CHANNEL, { message: text });
+    return true;
+  }, []);
+
+  const handleClearMessages = useCallback(() => {
+    setMessages([]);
+  }, []);
+
+  const statusMeta = getStatusMeta(status);
+
+  return (
+    <div className="relative flex h-dvh flex-col overflow-hidden bg-background text-foreground">
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_top,oklch(0.65_0.15_160/0.08),transparent_55%)] dark:bg-[radial-gradient(ellipse_at_top,oklch(0.65_0.15_160/0.12),transparent_55%)]"
+      />
+
+      <header className="relative z-10 shrink-0 border-b border-border/80 bg-card/75 backdrop-blur-md">
+        <div className="mx-auto flex h-14 w-full max-w-6xl items-center justify-between gap-3 px-4 sm:px-6">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-xs">
+              <Radio className="size-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h1 className="truncate text-sm font-semibold tracking-tight sm:text-base">
+                  RelayChat
+                </h1>
+                <Badge
+                  variant="secondary"
+                  className="hidden font-mono text-[10px] sm:inline-flex"
+                >
+                  Redis Pub/Sub
+                </Badge>
+              </div>
+              <p className="hidden truncate text-xs text-muted-foreground sm:block">
+                Real-time multi-node messaging via Fastify + Socket.IO
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <Badge
+              variant="outline"
+              className={cn("hidden sm:inline-flex", statusMeta.badgeClass)}
+            >
+              <span
+                className={cn("size-1.5 rounded-full", statusMeta.dotClass)}
+              />
+              {statusMeta.label}
+            </Badge>
+
+            <Badge variant="outline" className="gap-1.5 font-mono">
+              <Users className="size-3 text-muted-foreground" />
+              <span>{connectionCount}</span>
+              <span className="hidden text-muted-foreground sm:inline">
+                online
+              </span>
+            </Badge>
+
+            <Button
+              type="button"
+              variant="outline"
+              size="icon-sm"
+              onClick={() => setIsDark((prev) => !prev)}
+              aria-label={
+                isDark ? "Switch to light theme" : "Switch to dark theme"
+              }
+              title={isDark ? "Switch to light theme" : "Switch to dark theme"}
+            >
+              {isDark ? (
+                <Sun className="size-4" />
+              ) : (
+                <Moon className="size-4" />
+              )}
+            </Button>
+
+            <Button
+              type="button"
+              variant="outline"
+              size="icon-sm"
+              onClick={() => setShowMobilePanel((prev) => !prev)}
+              aria-label="Toggle cluster panel"
+              className="lg:hidden"
+            >
+              {showMobilePanel ? (
+                <X className="size-4" />
+              ) : (
+                <SlidersHorizontal className="size-4" />
+              )}
+            </Button>
+          </div>
+        </div>
+      </header>
+
+      <main className="relative z-10 mx-auto grid min-h-0 w-full max-w-6xl flex-1 grid-cols-1 gap-4 p-3 sm:p-5 lg:grid-cols-[290px_1fr]">
+        <div
+          className={cn(
+            "min-h-0 overflow-y-auto lg:block",
+            showMobilePanel ? "block" : "hidden"
+          )}
+        >
+          <ServerSidebar
+            endpoint={endpoint}
+            status={status}
+            socketId={socketId}
+            transport={transport}
+            connectionCount={connectionCount}
+            messageCount={messages.length}
+            portCounts={portCounts}
+            healthcheck={healthcheck}
+            onSelectEndpoint={handleSelectEndpoint}
+            onReconnect={handleReconnect}
+            onCheckHealth={handleCheckHealth}
+            onClearMessages={handleClearMessages}
+          />
+        </div>
+
+        <section
+          className={cn(
+            "flex min-h-0 flex-col overflow-hidden rounded-2xl border border-border/80 bg-card/85 shadow-sm backdrop-blur-sm",
+            showMobilePanel ? "hidden lg:flex" : "flex"
+          )}
+        >
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/80 px-4 py-3 sm:px-6">
+            <div className="flex min-w-0 items-center gap-2">
+              <Hash className="size-4 shrink-0 text-muted-foreground" />
+              <span className="truncate font-mono text-xs font-semibold sm:text-sm">
+                chat:new-message
+              </span>
+              <span className="hidden truncate font-mono text-[11px] text-muted-foreground md:inline">
+                ({endpoint})
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={handleReconnect}
+                className="lg:hidden"
+              >
+                <RefreshCw className="size-3" />
+                Reconnect
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={handleClearMessages}
+                disabled={messages.length === 0}
+                className="text-muted-foreground hover:text-destructive"
+              >
+                <Trash2 className="size-3" />
+                <span className="hidden sm:inline">Clear</span>
+              </Button>
+            </div>
+          </div>
+
+          {status === "error" && (
+            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 sm:px-6 dark:text-rose-300">
+              <div className="flex min-w-0 items-center gap-2">
+                <AlertTriangle className="size-4 shrink-0" />
+                <p className="truncate">
+                  {errorMessage || `Cannot connect to ${endpoint}`}. Ensure the
+                  server is running (`pnpm dev` or `docker compose up -d`).
+                </p>
+              </div>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={handleReconnect}
+                className="shrink-0 border-rose-500/40 bg-transparent hover:bg-rose-500/15"
+              >
+                Retry
+              </Button>
+            </div>
+          )}
+
+          <MessageList
+            messages={messages}
+            status={status}
+            onQuickSend={handleSendMessage}
+          />
+
+          <ChatComposer
+            status={status}
+            endpoint={endpoint}
+            onSendMessage={handleSendMessage}
+          />
+        </section>
+      </main>
+    </div>
+  );
+}
