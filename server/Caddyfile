@@ -1,0 +1,10 @@
+{
+    debug
+}
+
+# Use :80 for local development. For production with automatic HTTPS, replace :80 with your domain (e.g. api.chat.tomdoes.tech).
+:80 {
+    reverse_proxy chat-app-1:3001 chat-app-2:4000 chat-app-3:5000 {
+        lb_policy ip_hash
+    }
+}

@@ -1,0 +1,53 @@
+services:
+  chat-app-1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "3001:3001"
+    environment:
+      - PORT=3001
+      - CORS_ORIGIN=${CORS_ORIGIN:-http://localhost:3000}
+      - UPSTASH_REDIS_REST_URL=${UPSTASH_REDIS_REST_URL}
+
+  chat-app-2:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "4000:4000"
+    environment:
+      - PORT=4000
+      - CORS_ORIGIN=${CORS_ORIGIN:-http://localhost:3000}
+      - UPSTASH_REDIS_REST_URL=${UPSTASH_REDIS_REST_URL}
+
+  chat-app-3:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "5000:5000"
+    environment:
+      - PORT=5000
+      - CORS_ORIGIN=${CORS_ORIGIN:-http://localhost:3000}
+      - UPSTASH_REDIS_REST_URL=${UPSTASH_REDIS_REST_URL}
+
+  caddy:
+    image: caddy/caddy:2.7.3-alpine
+    container_name: caddy-server
+    restart: unless-stopped
+    depends_on:
+      - chat-app-1
+      - chat-app-2
+      - chat-app-3
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:
