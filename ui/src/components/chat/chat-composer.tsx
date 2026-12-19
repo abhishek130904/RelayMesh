@@ -4,11 +4,12 @@ import { useState, type FormEvent, type KeyboardEvent } from "react";
 import { CornerDownLeft, Send } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
-import type { ConnectionStatus } from "@/types/chat";
+import type { ActiveTarget, ConnectionStatus } from "@/types/chat";
 
 interface ChatComposerProps {
   status: ConnectionStatus;
   endpoint: string;
+  activeTarget: ActiveTarget;
   onSendMessage: (message: string) => boolean;
 }
 
@@ -17,6 +18,7 @@ const MAX_MESSAGE_LENGTH = 2000;
 export function ChatComposer({
   status,
   endpoint,
+  activeTarget,
   onSendMessage,
 }: ChatComposerProps) {
   const [draft, setDraft] = useState("");
@@ -46,6 +48,11 @@ export function ChatComposer({
     }
   }
 
+  const targetHint =
+    activeTarget.type === "dm"
+      ? `Private DM to @${activeTarget.username}…`
+      : `Message #${activeTarget.roomId}…`;
+
   return (
     <form
       onSubmit={handleSubmit}
@@ -62,7 +69,7 @@ export function ChatComposer({
           aria-label="Message input"
           placeholder={
             isConnected
-              ? "Write a message to broadcast over Redis…"
+              ? targetHint
               : `Waiting for connection to ${endpoint}…`
           }
           className="max-h-36 min-h-11 resize-none rounded-xl bg-background px-3.5 py-2.5 text-sm shadow-xs"

@@ -5,6 +5,7 @@ import { io, type Socket } from "socket.io-client";
 import {
   AlertTriangle,
   Hash,
+  Lock,
   LogOut,
   Moon,
   Radio,
@@ -27,14 +28,20 @@ import {
   normalizeServerUrl,
 } from "@/components/chat/status-helpers";
 import {
-  NEW_MESSAGE_CHANNEL,
+  DM_MESSAGE_CHANNEL,
+  JOIN_ROOM_CHANNEL,
   PRESENCE_UPDATED_CHANNEL,
+  ROOM_MESSAGE_CHANNEL,
+  ROOMS_UPDATED_CHANNEL,
+  getConversationKey,
+  type ActiveTarget,
   type AuthSession,
   type ChatMessage,
   type ConnectionStatus,
   type HealthcheckState,
   type PresenceSnapshot,
-  type ServerMessagePayload,
+  type ServerDmMessage,
+  type ServerRoomMessage,
 } from "@/types/chat";
 
 const DEFAULT_SOCKET_URL = normalizeServerUrl(
@@ -42,6 +49,7 @@ const DEFAULT_SOCKET_URL = normalizeServerUrl(
 );
 
 const SESSION_STORAGE_KEY = "relaychat_session";
+const DEFAULT_ROOMS = ["general", "engineering", "random"];
 
 async function probeHealthcheck(
   endpoint: string,
@@ -122,7 +130,14 @@ export function ChatRoom() {
     totalUsers: 0,
     totalSockets: 0,
   });
+  const [rooms, setRooms] = useState<string[]>(DEFAULT_ROOMS);
+  const [activeTarget, setActiveTarget] = useState<ActiveTarget>({
+    type: "room",
+    roomId: "general",
+  });
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [unreadByKey, setUnreadByKey] = useState<Record<string, number>>({});
+  const [dmPeers, setDmPeers] = useState<Record<string, string>>({});
   const [healthcheck, setHealthcheck] = useState<HealthcheckState>({
     state: "idle",
   });
@@ -130,6 +145,12 @@ export function ChatRoom() {
   const [showMobilePanel, setShowMobilePanel] = useState(false);
 
   const socketRef = useRef<Socket | null>(null);
+  const activeKeyRef = useRef<string>(getConversationKey(activeTarget));
+  const customRoomsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    activeKeyRef.current = getConversationKey(activeTarget);
+  }, [activeTarget]);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", isDark);
@@ -188,6 +209,11 @@ export function ChatRoom() {
       setSocketId(socket.id ?? null);
       setTransport(socket.io.engine.transport.name);
       socket.io.engine.on("upgrade", handleUpgrade);
+
+      // Re-join any custom rooms when switching cluster nodes or reconnecting
+      for (const roomId of customRoomsRef.current) {
+        socket.emit(JOIN_ROOM_CHANNEL, { roomId });
+      }
     });
 
     socket.on("disconnect", (reason) => {
@@ -217,19 +243,48 @@ export function ChatRoom() {
     socket.on(
       PRESENCE_UPDATED_CHANNEL,
       (payload?: Partial<PresenceSnapshot>) => {
+        const users = Array.isArray(payload?.users) ? payload.users : [];
         setPresence({
-          users: Array.isArray(payload?.users) ? payload.users : [],
+          users,
           totalUsers: Number(payload?.totalUsers ?? 0),
           totalSockets: Number(payload?.totalSockets ?? 0),
+        });
+
+        setDmPeers((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const u of users) {
+            if (next[u.userId] !== u.username) {
+              next[u.userId] = u.username;
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
         });
       }
     );
 
-    socket.on(NEW_MESSAGE_CHANNEL, (payload?: ServerMessagePayload) => {
-      if (!payload || typeof payload.message !== "string") {
+    socket.on(
+      ROOMS_UPDATED_CHANNEL,
+      (payload?: { rooms?: unknown }) => {
+        if (!Array.isArray(payload?.rooms)) {
+          return;
+        }
+        const validRooms = payload.rooms.filter(
+          (item): item is string => typeof item === "string"
+        );
+        if (validRooms.length > 0) {
+          setRooms(validRooms);
+        }
+      }
+    );
+
+    socket.on(ROOM_MESSAGE_CHANNEL, (payload?: ServerRoomMessage) => {
+      if (!payload || typeof payload.message !== "string" || !payload.roomId) {
         return;
       }
 
+      const conversationKey = `room:${payload.roomId}`;
       const isSelf = payload.userId === session.user.userId;
 
       setMessages((prev) => {
@@ -240,15 +295,69 @@ export function ChatRoom() {
           ...prev,
           {
             id: payload.id || crypto.randomUUID(),
+            conversationKey,
+            scope: "room",
             message: payload.message,
-            userId: payload.userId,
-            username: payload.username || "Unknown",
+            senderId: payload.userId,
+            senderName: payload.username || "Unknown",
             createdAt: payload.createdAt || new Date().toISOString(),
             port: Number(payload.port) || 0,
             isSelf,
           },
         ];
       });
+
+      if (activeKeyRef.current !== conversationKey) {
+        setUnreadByKey((prev) => ({
+          ...prev,
+          [conversationKey]: (prev[conversationKey] ?? 0) + 1,
+        }));
+      }
+    });
+
+    socket.on(DM_MESSAGE_CHANNEL, (payload?: ServerDmMessage) => {
+      if (!payload || typeof payload.message !== "string") {
+        return;
+      }
+
+      const isSelf = payload.fromUserId === session.user.userId;
+      const peerUserId = isSelf ? payload.toUserId : payload.fromUserId;
+      const conversationKey = `dm:${peerUserId}`;
+
+      if (!isSelf) {
+        setDmPeers((prev) =>
+          prev[peerUserId] === payload.fromUsername
+            ? prev
+            : { ...prev, [peerUserId]: payload.fromUsername }
+        );
+      }
+
+      setMessages((prev) => {
+        if (prev.some((item) => item.id === payload.id)) {
+          return prev;
+        }
+        return [
+          ...prev,
+          {
+            id: payload.id || crypto.randomUUID(),
+            conversationKey,
+            scope: "dm",
+            message: payload.message,
+            senderId: payload.fromUserId,
+            senderName: payload.fromUsername || "Unknown",
+            createdAt: payload.createdAt || new Date().toISOString(),
+            port: Number(payload.port) || 0,
+            isSelf,
+          },
+        ];
+      });
+
+      if (activeKeyRef.current !== conversationKey) {
+        setUnreadByKey((prev) => ({
+          ...prev,
+          [conversationKey]: (prev[conversationKey] ?? 0) + 1,
+        }));
+      }
     });
 
     return () => {
@@ -260,15 +369,56 @@ export function ChatRoom() {
     };
   }, [endpoint, reconnectSeq, session]);
 
-  const portCounts = useMemo(() => {
-    const counts: Record<number, number> = {};
-    for (const item of messages) {
-      if (item.port > 0) {
-        counts[item.port] = (counts[item.port] ?? 0) + 1;
-      }
+  const activeKey = getConversationKey(activeTarget);
+
+  const visibleMessages = useMemo(
+    () => messages.filter((item) => item.conversationKey === activeKey),
+    [messages, activeKey]
+  );
+
+  const handleSelectTarget = useCallback((nextTarget: ActiveTarget) => {
+    const key = getConversationKey(nextTarget);
+    if (nextTarget.type === "room") {
+      customRoomsRef.current.add(nextTarget.roomId);
+      socketRef.current?.emit(JOIN_ROOM_CHANNEL, { roomId: nextTarget.roomId });
     }
-    return counts;
-  }, [messages]);
+    setActiveTarget(nextTarget);
+    setUnreadByKey((prev) => {
+      if (!prev[key]) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    setShowMobilePanel(false);
+  }, []);
+
+  const handleCreateOrJoinRoom = useCallback((roomId: string) => {
+    customRoomsRef.current.add(roomId);
+    socketRef.current?.emit(
+      JOIN_ROOM_CHANNEL,
+      { roomId },
+      (ack?: { ok: boolean; roomId?: string }) => {
+        if (ack?.ok && ack.roomId) {
+          setRooms((prev) =>
+            prev.includes(ack.roomId!) ? prev : [...prev, ack.roomId!]
+          );
+        }
+      }
+    );
+    const key = `room:${roomId}`;
+    setActiveTarget({ type: "room", roomId });
+    setUnreadByKey((prev) => {
+      if (!prev[key]) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    setShowMobilePanel(false);
+  }, []);
 
   const handleAuthenticated = useCallback(
     (nextSession: AuthSession, targetEndpoint: string) => {
@@ -287,8 +437,11 @@ export function ChatRoom() {
 
   const handleSignOut = useCallback(() => {
     window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
+    customRoomsRef.current.clear();
     setSession(null);
     setMessages([]);
+    setUnreadByKey({});
+    setDmPeers({});
     setPresence({ users: [], totalUsers: 0, totalSockets: 0 });
     setSocketId(null);
     setTransport(null);
@@ -329,19 +482,34 @@ export function ChatRoom() {
     });
   }, [endpoint]);
 
-  const handleSendMessage = useCallback((text: string): boolean => {
-    const socket = socketRef.current;
-    if (!socket || !socket.connected) {
-      return false;
-    }
+  const handleSendMessage = useCallback(
+    (text: string): boolean => {
+      const socket = socketRef.current;
+      if (!socket || !socket.connected) {
+        return false;
+      }
 
-    socket.emit(NEW_MESSAGE_CHANNEL, { message: text });
-    return true;
-  }, []);
+      if (activeTarget.type === "room") {
+        socket.emit(ROOM_MESSAGE_CHANNEL, {
+          roomId: activeTarget.roomId,
+          message: text,
+        });
+      } else {
+        socket.emit(DM_MESSAGE_CHANNEL, {
+          toUserId: activeTarget.userId,
+          message: text,
+        });
+      }
+      return true;
+    },
+    [activeTarget]
+  );
 
-  const handleClearMessages = useCallback(() => {
-    setMessages([]);
-  }, []);
+  const handleClearConversation = useCallback(() => {
+    setMessages((prev) =>
+      prev.filter((item) => item.conversationKey !== activeKey)
+    );
+  }, [activeKey]);
 
   if (isRestoringSession) {
     return (
@@ -365,6 +533,9 @@ export function ChatRoom() {
   }
 
   const statusMeta = getStatusMeta(status);
+  const isActiveDmOnline =
+    activeTarget.type === "dm" &&
+    presence.users.some((u) => u.userId === activeTarget.userId);
 
   return (
     <div className="relative flex h-dvh flex-col overflow-hidden bg-background text-foreground">
@@ -388,7 +559,7 @@ export function ChatRoom() {
                   variant="secondary"
                   className="hidden font-mono text-[10px] sm:inline-flex"
                 >
-                  JWT + Redis Presence
+                  Rooms + 1:1 DMs
                 </Badge>
               </div>
               <p className="hidden truncate text-xs text-muted-foreground sm:block">
@@ -466,10 +637,10 @@ export function ChatRoom() {
         </div>
       </header>
 
-      <main className="relative z-10 mx-auto grid min-h-0 w-full max-w-6xl flex-1 grid-cols-1 gap-4 p-3 sm:p-5 lg:grid-cols-[300px_1fr]">
+      <main className="relative z-10 mx-auto grid min-h-0 w-full max-w-6xl flex-1 grid-cols-1 gap-4 p-3 sm:p-5 lg:grid-cols-[310px_1fr]">
         <div
           className={cn(
-            "min-h-0 overflow-y-auto lg:block",
+            "min-h-0 overflow-y-auto pr-0.5 lg:block",
             showMobilePanel ? "block" : "hidden"
           )}
         >
@@ -480,13 +651,18 @@ export function ChatRoom() {
             socketId={socketId}
             transport={transport}
             presence={presence}
-            messageCount={messages.length}
-            portCounts={portCounts}
+            rooms={rooms}
+            dmPeers={dmPeers}
+            activeTarget={activeTarget}
+            unreadByKey={unreadByKey}
+            activeMessageCount={visibleMessages.length}
             healthcheck={healthcheck}
+            onSelectTarget={handleSelectTarget}
+            onCreateOrJoinRoom={handleCreateOrJoinRoom}
             onSelectEndpoint={handleSelectEndpoint}
             onReconnect={handleReconnect}
             onCheckHealth={handleCheckHealth}
-            onClearMessages={handleClearMessages}
+            onClearConversation={handleClearConversation}
             onSignOut={handleSignOut}
           />
         </div>
@@ -499,13 +675,38 @@ export function ChatRoom() {
         >
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/80 px-4 py-3 sm:px-6">
             <div className="flex min-w-0 items-center gap-2">
-              <Hash className="size-4 shrink-0 text-muted-foreground" />
-              <span className="truncate font-mono text-xs font-semibold sm:text-sm">
-                chat:new-message
-              </span>
-              <span className="hidden truncate font-mono text-[11px] text-muted-foreground md:inline">
-                ({endpoint})
-              </span>
+              {activeTarget.type === "dm" ? (
+                <>
+                  <Lock className="size-4 shrink-0 text-emerald-500" />
+                  <span className="truncate text-sm font-semibold">
+                    {activeTarget.username}
+                  </span>
+                  <Badge
+                    variant="outline"
+                    className={cn(
+                      "font-mono text-[10px]",
+                      isActiveDmOnline
+                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300"
+                        : "text-muted-foreground"
+                    )}
+                  >
+                    {isActiveDmOnline ? "online" : "offline"}
+                  </Badge>
+                  <span className="hidden truncate font-mono text-[11px] text-muted-foreground md:inline">
+                    · Private 1-to-1 DM
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Hash className="size-4 shrink-0 text-muted-foreground" />
+                  <span className="truncate font-mono text-xs font-semibold sm:text-sm">
+                    {activeTarget.roomId}
+                  </span>
+                  <span className="hidden truncate font-mono text-[11px] text-muted-foreground md:inline">
+                    ({endpoint})
+                  </span>
+                </>
+              )}
             </div>
 
             <div className="flex items-center gap-1.5">
@@ -523,8 +724,8 @@ export function ChatRoom() {
                 type="button"
                 variant="ghost"
                 size="xs"
-                onClick={handleClearMessages}
-                disabled={messages.length === 0}
+                onClick={handleClearConversation}
+                disabled={visibleMessages.length === 0}
                 className="text-muted-foreground hover:text-destructive"
               >
                 <Trash2 className="size-3" />
@@ -555,7 +756,8 @@ export function ChatRoom() {
           )}
 
           <MessageList
-            messages={messages}
+            activeTarget={activeTarget}
+            messages={visibleMessages}
             status={status}
             onQuickSend={handleSendMessage}
           />
@@ -563,6 +765,7 @@ export function ChatRoom() {
           <ChatComposer
             status={status}
             endpoint={endpoint}
+            activeTarget={activeTarget}
             onSendMessage={handleSendMessage}
           />
         </section>

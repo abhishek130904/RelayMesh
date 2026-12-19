@@ -20,6 +20,7 @@ function fromBase64Url(input: string): string {
   return Buffer.from(input, "base64url").toString("utf8");
 }
 
+/** Normalizes and validates display names (2–24 characters). */
 export function sanitizeUsername(raw: unknown): string | null {
   if (typeof raw !== "string") {
     return null;
@@ -31,6 +32,7 @@ export function sanitizeUsername(raw: unknown): string | null {
   return normalized;
 }
 
+/** Signs an HS256 JWT containing userId and username. */
 export function signAuthToken(user: AuthUser, secret: string): string {
   const nowSeconds = Math.floor(Date.now() / 1000);
   const header = toBase64Url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
@@ -51,6 +53,7 @@ export function signAuthToken(user: AuthUser, secret: string): string {
   return `${signingInput}.${signature}`;
 }
 
+/** Verifies an HS256 JWT signature and expiration, returning the user or null. */
 export function verifyAuthToken(
   token: unknown,
   secret: string
@@ -112,6 +115,7 @@ export function verifyAuthToken(
   }
 }
 
+/** Creates a new user identity and signed session JWT. */
 export function createSession(
   rawUsername: unknown,
   secret: string

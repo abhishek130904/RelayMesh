@@ -1,11 +1,15 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { ArrowDown, MessageSquareText, Sparkles } from "lucide-react";
+import { ArrowDown, Lock, MessageSquareText, Sparkles } from "lucide-react";
 import { cn } from "cn";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import type { ChatMessage, ConnectionStatus } from "@/types/chat";
+import type {
+  ActiveTarget,
+  ChatMessage,
+  ConnectionStatus,
+} from "@/types/chat";
 import {
   formatFullDateTime,
   formatMessageTime,
@@ -13,18 +17,14 @@ import {
 } from "@/components/chat/status-helpers";
 
 interface MessageListProps {
+  activeTarget: ActiveTarget;
   messages: ChatMessage[];
   status: ConnectionStatus;
   onQuickSend: (text: string) => void;
 }
 
-const STARTER_PROMPTS = [
-  "Hello across Redis Pub/Sub!",
-  "Testing multi-node fan-out",
-  "Ping from RelayChat UI",
-];
-
 export function MessageList({
+  activeTarget,
   messages,
   status,
   onQuickSend,
@@ -50,13 +50,24 @@ export function MessageList({
     if (isNearBottomRef.current) {
       bottomRef.current?.scrollIntoView({ behavior: "smooth" });
     }
-  }, [messages.length]);
+  }, [messages.length, activeTarget]);
 
   function scrollToLatest() {
     isNearBottomRef.current = true;
     setShowJumpButton(false);
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }
+
+  const starterPrompts =
+    activeTarget.type === "dm"
+      ? [
+          `Hey ${activeTarget.username}!`,
+          "Testing 1-to-1 DM across nodes",
+        ]
+      : [
+          `Hello #${activeTarget.roomId}!`,
+          "Testing room-scoped Redis fan-out",
+        ];
 
   return (
     <div className="relative flex-1 min-h-0">
@@ -68,18 +79,24 @@ export function MessageList({
         {messages.length === 0 ? (
           <div className="flex h-full min-h-[260px] flex-col items-center justify-center text-center">
             <div className="mb-4 flex size-12 items-center justify-center rounded-2xl border border-border/80 bg-muted/60 text-primary shadow-xs">
-              <MessageSquareText className="size-6" />
+              {activeTarget.type === "dm" ? (
+                <Lock className="size-6" />
+              ) : (
+                <MessageSquareText className="size-6" />
+              )}
             </div>
             <h3 className="text-base font-semibold tracking-tight">
-              No messages in this session yet
+              {activeTarget.type === "dm"
+                ? `Private conversation with ${activeTarget.username}`
+                : `Welcome to #${activeTarget.roomId}`}
             </h3>
             <p className="mt-1.5 max-w-md text-sm text-muted-foreground">
-              Your identity is JWT-verified across all backend instances. Open
-              another tab with a different username and node port to watch live
-              multi-user fan-out.
+              {activeTarget.type === "dm"
+                ? `Messages here are routed exclusively to room user:${activeTarget.userId.slice(0, 8)}… and your own tabs—no other users in the cluster receive them.`
+                : `Messages here are broadcast via Redis only to sockets joined to room:${activeTarget.roomId}.`}
             </p>
             <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
-              {STARTER_PROMPTS.map((prompt) => (
+              {starterPrompts.map((prompt) => (
                 <button
                   key={prompt}
                   type="button"
@@ -122,8 +139,13 @@ export function MessageList({
                     item.isSelf ? "justify-end" : "justify-start"
                   )}
                 >
+                  {item.scope === "dm" && (
+                    <Lock className="size-3 text-emerald-500" />
+                  )}
                   <span className="font-medium text-foreground/80">
-                    {item.isSelf ? `${item.username} (You)` : item.username}
+                    {item.isSelf
+                      ? `${item.senderName} (You)`
+                      : item.senderName}
                   </span>
                   <span aria-hidden="true">·</span>
                   <Badge

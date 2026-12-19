@@ -1,5 +1,5 @@
 import type { Redis } from "ioredis";
-import type { AuthUser } from "./auth.js";
+import type { AuthUser } from "../lib/auth.js";
 
 const PRESENCE_LEASES_KEY = "chat:presence:leases";
 const PRESENCE_META_KEY = "chat:presence:meta";
@@ -24,17 +24,14 @@ export interface PresenceSnapshot {
   totalSockets: number;
 }
 
-export class PresenceTracker {
+/** Tracks connected users across server instances using Redis ZSET TTL leases. */
+export class PresenceService {
   private readonly localSockets = new Set<string>();
 
   constructor(
     private readonly redis: Redis,
     private readonly port: number
   ) {}
-
-  getLocalCount(): number {
-    return this.localSockets.size;
-  }
 
   async addSocket(socketId: string, user: AuthUser): Promise<PresenceSnapshot> {
     this.localSockets.add(socketId);
@@ -67,7 +64,10 @@ export class PresenceTracker {
     return this.getSnapshot();
   }
 
-  async refreshAndPrune(): Promise<{ expiredCount: number; snapshot: PresenceSnapshot | null }> {
+  async refreshAndPrune(): Promise<{
+    expiredCount: number;
+    snapshot: PresenceSnapshot | null;
+  }> {
     if (this.localSockets.size === 0) {
       return { expiredCount: 0, snapshot: null };
     }
@@ -86,8 +86,7 @@ export class PresenceTracker {
       return { expiredCount: 0, snapshot: null };
     }
 
-    const snapshot = await this.getSnapshot();
-    return { expiredCount, snapshot };
+    return { expiredCount, snapshot: await this.getSnapshot() };
   }
 
   async removeAllLocalSockets(): Promise<PresenceSnapshot | null> {
