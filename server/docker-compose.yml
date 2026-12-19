@@ -9,6 +9,7 @@ services:
       - PORT=3001
       - CORS_ORIGIN=${CORS_ORIGIN:-http://localhost:3000}
       - UPSTASH_REDIS_REST_URL=${UPSTASH_REDIS_REST_URL}
+      - JWT_SECRET=${JWT_SECRET:-dev-local-jwt-secret-change-in-prod}
 
   chat-app-2:
     build:
@@ -20,6 +21,7 @@ services:
       - PORT=4000
       - CORS_ORIGIN=${CORS_ORIGIN:-http://localhost:3000}
       - UPSTASH_REDIS_REST_URL=${UPSTASH_REDIS_REST_URL}
+      - JWT_SECRET=${JWT_SECRET:-dev-local-jwt-secret-change-in-prod}
 
   chat-app-3:
     build:
@@ -31,6 +33,7 @@ services:
       - PORT=5000
       - CORS_ORIGIN=${CORS_ORIGIN:-http://localhost:3000}
       - UPSTASH_REDIS_REST_URL=${UPSTASH_REDIS_REST_URL}
+      - JWT_SECRET=${JWT_SECRET:-dev-local-jwt-secret-change-in-prod}
 
   caddy:
     image: caddy/caddy:2.7.3-alpine

@@ -74,9 +74,9 @@ export function MessageList({
               No messages in this session yet
             </h3>
             <p className="mt-1.5 max-w-md text-sm text-muted-foreground">
-              Messages are broadcast across connected Fastify + Socket.IO nodes
-              through Upstash Redis Pub/Sub. Open another tab on a different
-              port to watch live cross-instance delivery.
+              Your identity is JWT-verified across all backend instances. Open
+              another tab with a different username and node port to watch live
+              multi-user fan-out.
             </p>
             <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
               {STARTER_PROMPTS.map((prompt) => (
@@ -122,8 +122,8 @@ export function MessageList({
                     item.isSelf ? "justify-end" : "justify-start"
                   )}
                 >
-                  <span className="font-medium">
-                    {item.isSelf ? "You" : "Client"}
+                  <span className="font-medium text-foreground/80">
+                    {item.isSelf ? `${item.username} (You)` : item.username}
                   </span>
                   <span aria-hidden="true">·</span>
                   <Badge

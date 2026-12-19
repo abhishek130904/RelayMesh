@@ -1,5 +1,4 @@
-export const CONNECTION_COUNT_UPDATED_CHANNEL =
-  "chat:connection-count-updated" as const;
+export const PRESENCE_UPDATED_CHANNEL = "chat:presence-updated" as const;
 
 export const NEW_MESSAGE_CHANNEL = "chat:new-message" as const;
 
@@ -9,13 +8,34 @@ export type ConnectionStatus =
   | "disconnected"
   | "error";
 
-export interface ConnectionCountPayload {
-  count: string | number;
+export interface AuthUser {
+  userId: string;
+  username: string;
+}
+
+export interface AuthSession {
+  token: string;
+  user: AuthUser;
+}
+
+export interface OnlineUser {
+  userId: string;
+  username: string;
+  socketsCount: number;
+  ports: number[];
+}
+
+export interface PresenceSnapshot {
+  users: OnlineUser[];
+  totalUsers: number;
+  totalSockets: number;
 }
 
 export interface ServerMessagePayload {
   id: string;
   message: string;
+  userId: string;
+  username: string;
   createdAt: string;
   port: number;
 }

@@ -6,6 +6,16 @@ import fastifyIO from "fastify-socket.io";
 import { Redis } from "ioredis";
 import closeWithGrace from "close-with-grace";
 import type { Server, Socket } from "socket.io";
+import {
+  createSession,
+  verifyAuthToken,
+  type AuthUser,
+} from "./auth.js";
+import {
+  HEARTBEAT_INTERVAL_MS,
+  PresenceTracker,
+  type PresenceSnapshot,
+} from "./presence.js";
 
 declare module "fastify" {
   interface FastifyInstance {
@@ -19,14 +29,20 @@ const PORT = parseInt(process.env.PORT || "3001", 10);
 const HOST = process.env.HOST || "0.0.0.0";
 const CORS_ORIGIN = process.env.CORS_ORIGIN || "http://localhost:3000";
 const UPSTASH_REDIS_REST_URL = process.env.UPSTASH_REDIS_REST_URL;
+const JWT_SECRET =
+  process.env.JWT_SECRET || "dev-local-jwt-secret-change-in-prod";
 
-const CONNECTION_COUNT_KEY = "chat:connection-count";
-const CONNECTION_COUNT_UPDATED_CHANNEL = "chat:connection-count-updated";
+const PRESENCE_UPDATED_CHANNEL = "chat:presence-updated";
 const NEW_MESSAGE_CHANNEL = "chat:new-message";
+const MAX_MESSAGE_LENGTH = 2000;
 
 if (!UPSTASH_REDIS_REST_URL) {
   console.error("missing UPSTASH_REDIS_REST_URL");
   process.exit(1);
+}
+
+if (!process.env.JWT_SECRET) {
+  console.warn("JWT_SECRET not set; using development fallback secret");
 }
 
 const publisher = new Redis(UPSTASH_REDIS_REST_URL);
@@ -40,7 +56,19 @@ subscriber.on("error", (err: Error) => {
   console.error("Redis subscriber error:", err.message);
 });
 
-let connectedClients = 0;
+const presence = new PresenceTracker(publisher, PORT);
+
+interface PublishedMessage {
+  id: string;
+  message: string;
+  userId: string;
+  username: string;
+  createdAt: string;
+}
+
+async function publishPresence(snapshot: PresenceSnapshot): Promise<void> {
+  await publisher.publish(PRESENCE_UPDATED_CHANNEL, JSON.stringify(snapshot));
+}
 
 async function buildServer() {
   const app = fastify();
@@ -55,56 +83,102 @@ async function buildServer() {
     },
   });
 
-  const currentCount = await publisher.get(CONNECTION_COUNT_KEY);
+  app.post("/auth/session", async (request, reply) => {
+    const body = (request.body ?? {}) as { username?: unknown };
+    const session = createSession(body.username, JWT_SECRET);
 
-  if (!currentCount) {
-    await publisher.set(CONNECTION_COUNT_KEY, 0);
-  }
+    if (!session) {
+      return reply.code(400).send({
+        error: "Username must be between 2 and 24 characters.",
+      });
+    }
+
+    return session;
+  });
+
+  app.get("/auth/session", async (request, reply) => {
+    const authHeader = request.headers.authorization;
+    const token = authHeader?.startsWith("Bearer ")
+      ? authHeader.slice(7)
+      : undefined;
+    const user = verifyAuthToken(token, JWT_SECRET);
+
+    if (!user) {
+      return reply.code(401).send({ error: "Unauthorized" });
+    }
+
+    return { user };
+  });
+
+  app.io.use((socket, next) => {
+    const handshakeAuth = socket.handshake.auth as { token?: unknown } | undefined;
+    const authHeader = socket.handshake.headers.authorization;
+    const bearerToken =
+      typeof authHeader === "string" && authHeader.startsWith("Bearer ")
+        ? authHeader.slice(7)
+        : undefined;
+    const token = handshakeAuth?.token ?? bearerToken;
+
+    const user = verifyAuthToken(token, JWT_SECRET);
+    if (!user) {
+      return next(new Error("Unauthorized: invalid or expired session token"));
+    }
+
+    (socket.data as { user: AuthUser }).user = user;
+    next();
+  });
 
   app.io.on("connection", async (socket: Socket) => {
-    connectedClients++;
+    const user = (socket.data as { user: AuthUser }).user;
+    const socketKey = `${PORT}:${socket.id}`;
 
-    socket.on(NEW_MESSAGE_CHANNEL, async (payload?: { message?: string }) => {
-      const message = payload?.message;
-
-      if (!message) {
+    socket.on(NEW_MESSAGE_CHANNEL, async (payload?: { message?: unknown }) => {
+      if (typeof payload?.message !== "string") {
         return;
       }
 
-      console.log("rest", message);
-      await publisher.publish(NEW_MESSAGE_CHANNEL, message.toString());
+      const trimmed = payload.message.trim();
+      if (!trimmed || trimmed.length > MAX_MESSAGE_LENGTH) {
+        return;
+      }
+
+      const outgoing: PublishedMessage = {
+        id: randomUUID(),
+        message: trimmed,
+        userId: user.userId,
+        username: user.username,
+        createdAt: new Date().toISOString(),
+      };
+
+      await publisher.publish(NEW_MESSAGE_CHANNEL, JSON.stringify(outgoing));
     });
 
     socket.on("disconnect", async () => {
-      connectedClients--;
-      const decrResult = await publisher.decr(CONNECTION_COUNT_KEY);
-      await publisher.publish(
-        CONNECTION_COUNT_UPDATED_CHANNEL,
-        String(decrResult)
-      );
+      try {
+        const snapshot = await presence.removeSocket(socketKey);
+        await publishPresence(snapshot);
+      } catch (err) {
+        console.error("Failed to remove socket presence:", err);
+      }
     });
 
-    const incResult = await publisher.incr(CONNECTION_COUNT_KEY);
-
-    await publisher.publish(
-      CONNECTION_COUNT_UPDATED_CHANNEL,
-      String(incResult)
-    );
+    try {
+      const snapshot = await presence.addSocket(socketKey, user);
+      await publishPresence(snapshot);
+    } catch (err) {
+      console.error("Failed to register socket presence:", err);
+    }
   });
 
   subscriber.subscribe(
-    CONNECTION_COUNT_UPDATED_CHANNEL,
+    PRESENCE_UPDATED_CHANNEL,
     (err: Error | null | undefined, count: unknown) => {
       if (err) {
-        console.error(
-          `Error subscribing to ${CONNECTION_COUNT_UPDATED_CHANNEL}`,
-          err
-        );
+        console.error(`Error subscribing to ${PRESENCE_UPDATED_CHANNEL}`, err);
         return;
       }
-
       console.log(
-        `${count} clients subscribed to ${CONNECTION_COUNT_UPDATED_CHANNEL} channel`
+        `${count} clients subscribed to ${PRESENCE_UPDATED_CHANNEL} channel`
       );
     }
   );
@@ -116,30 +190,33 @@ async function buildServer() {
         console.error(`Error subscribing to ${NEW_MESSAGE_CHANNEL}`, err);
         return;
       }
-
       console.log(
         `${count} clients subscribed to ${NEW_MESSAGE_CHANNEL} channel`
       );
     }
   );
 
-  subscriber.on("message", (channel: string, text: string) => {
-    if (channel === CONNECTION_COUNT_UPDATED_CHANNEL) {
-      app.io.emit(CONNECTION_COUNT_UPDATED_CHANNEL, {
-        count: text,
-      });
-
+  subscriber.on("message", (channel: string, raw: string) => {
+    if (channel === PRESENCE_UPDATED_CHANNEL) {
+      try {
+        const snapshot = JSON.parse(raw) as PresenceSnapshot;
+        app.io.emit(PRESENCE_UPDATED_CHANNEL, snapshot);
+      } catch (err) {
+        console.error("Invalid presence payload:", err);
+      }
       return;
     }
 
     if (channel === NEW_MESSAGE_CHANNEL) {
-      app.io.emit(NEW_MESSAGE_CHANNEL, {
-        message: text,
-        id: randomUUID(),
-        createdAt: new Date(),
-        port: PORT,
-      });
-
+      try {
+        const parsed = JSON.parse(raw) as PublishedMessage;
+        app.io.emit(NEW_MESSAGE_CHANNEL, {
+          ...parsed,
+          port: PORT,
+        });
+      } catch (err) {
+        console.error("Invalid message payload:", err);
+      }
       return;
     }
   });
@@ -157,6 +234,18 @@ async function buildServer() {
 async function main() {
   const app = await buildServer();
 
+  const heartbeatTimer = setInterval(async () => {
+    try {
+      const { snapshot } = await presence.refreshAndPrune();
+      if (snapshot) {
+        await publishPresence(snapshot);
+      }
+    } catch (err) {
+      console.error("Presence heartbeat error:", err);
+    }
+  }, HEARTBEAT_INTERVAL_MS);
+  heartbeatTimer.unref();
+
   try {
     await app.listen({
       port: PORT,
@@ -164,19 +253,19 @@ async function main() {
     });
 
     closeWithGrace({ delay: 2000 }, async ({ err }) => {
+      clearInterval(heartbeatTimer);
+
       if (err) {
         console.error(err);
       }
 
-      if (connectedClients > 0) {
-        const currentCount = parseInt(
-          (await publisher.get(CONNECTION_COUNT_KEY)) || "0",
-          10
-        );
-
-        const newCount = Math.max(currentCount - connectedClients, 0);
-
-        await publisher.set(CONNECTION_COUNT_KEY, newCount);
+      try {
+        const snapshot = await presence.removeAllLocalSockets();
+        if (snapshot) {
+          await publishPresence(snapshot);
+        }
+      } catch (cleanupErr) {
+        console.error("Error cleaning presence on shutdown:", cleanupErr);
       }
 
       await app.close();
@@ -186,6 +275,7 @@ async function main() {
 
     console.log(`Server started at http://${HOST}:${PORT}`);
   } catch (e) {
+    clearInterval(heartbeatTimer);
     console.error(e);
     process.exit(1);
   }

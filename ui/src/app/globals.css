@@ -126,5 +126,10 @@
   }
   html {
     @apply font-sans;
+    color-scheme: light dark;
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: oklch(0.55 0 0 / 0.35) transparent;
   }
 }

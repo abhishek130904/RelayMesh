@@ -5,6 +5,7 @@ import { io, type Socket } from "socket.io-client";
 import {
   AlertTriangle,
   Hash,
+  LogOut,
   Moon,
   Radio,
   RefreshCw,
@@ -18,6 +19,7 @@ import { cn } from "cn";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ChatComposer } from "@/components/chat/chat-composer";
+import { JoinScreen } from "@/components/chat/join-screen";
 import { MessageList } from "@/components/chat/message-list";
 import { ServerSidebar } from "@/components/chat/server-sidebar";
 import {
@@ -25,18 +27,21 @@ import {
   normalizeServerUrl,
 } from "@/components/chat/status-helpers";
 import {
-  CONNECTION_COUNT_UPDATED_CHANNEL,
   NEW_MESSAGE_CHANNEL,
+  PRESENCE_UPDATED_CHANNEL,
+  type AuthSession,
   type ChatMessage,
-  type ConnectionCountPayload,
   type ConnectionStatus,
   type HealthcheckState,
+  type PresenceSnapshot,
   type ServerMessagePayload,
 } from "@/types/chat";
 
 const DEFAULT_SOCKET_URL = normalizeServerUrl(
   process.env.NEXT_PUBLIC_SOCKET_URL || "http://localhost:3001"
 );
+
+const SESSION_STORAGE_KEY = "relaychat_session";
 
 async function probeHealthcheck(
   endpoint: string,
@@ -66,14 +71,57 @@ async function probeHealthcheck(
   }
 }
 
+async function restoreStoredSession(
+  endpoint: string,
+  signal: AbortSignal
+): Promise<AuthSession | null> {
+  try {
+    const raw = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) {
+      return null;
+    }
+    const parsed = JSON.parse(raw) as Partial<AuthSession>;
+    if (!parsed.token || !parsed.user?.userId || !parsed.user?.username) {
+      window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
+      return null;
+    }
+
+    const response = await fetch(`${endpoint}/auth/session`, {
+      headers: {
+        Authorization: `Bearer ${parsed.token}`,
+      },
+      signal,
+    });
+
+    if (!response.ok) {
+      window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
+      return null;
+    }
+
+    return {
+      token: parsed.token,
+      user: parsed.user,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function ChatRoom() {
   const [endpoint, setEndpoint] = useState(DEFAULT_SOCKET_URL);
+  const [session, setSession] = useState<AuthSession | null>(null);
+  const [isRestoringSession, setIsRestoringSession] = useState(true);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [reconnectSeq, setReconnectSeq] = useState(0);
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [socketId, setSocketId] = useState<string | null>(null);
   const [transport, setTransport] = useState<string | null>(null);
-  const [connectionCount, setConnectionCount] = useState(0);
+  const [presence, setPresence] = useState<PresenceSnapshot>({
+    users: [],
+    totalUsers: 0,
+    totalSockets: 0,
+  });
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [healthcheck, setHealthcheck] = useState<HealthcheckState>({
     state: "idle",
@@ -82,13 +130,35 @@ export function ChatRoom() {
   const [showMobilePanel, setShowMobilePanel] = useState(false);
 
   const socketRef = useRef<Socket | null>(null);
-  const pendingSelfRef = useRef<string[]>([]);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", isDark);
   }, [isDark]);
 
   useEffect(() => {
+    const controller = new AbortController();
+
+    void restoreStoredSession(endpoint, controller.signal).then((restored) => {
+      if (!controller.signal.aborted) {
+        if (restored) {
+          setSession(restored);
+        }
+        setIsRestoringSession(false);
+      }
+    });
+
+    return () => {
+      controller.abort();
+    };
+    // Only restore session once on initial mount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (!session) {
+      return;
+    }
+
     const controller = new AbortController();
 
     void probeHealthcheck(endpoint, controller.signal).then((result) => {
@@ -98,6 +168,9 @@ export function ChatRoom() {
     });
 
     const socket = io(endpoint, {
+      auth: {
+        token: session.token,
+      },
       transports: ["websocket", "polling"],
       reconnectionAttempts: 10,
       reconnectionDelay: 1000,
@@ -127,6 +200,14 @@ export function ChatRoom() {
     });
 
     socket.on("connect_error", (err) => {
+      if (err.message.toLowerCase().includes("unauthorized")) {
+        window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
+        setAuthError("Session expired or invalid. Please sign in again.");
+        setSession(null);
+        setStatus("disconnected");
+        return;
+      }
+
       setStatus("error");
       setSocketId(null);
       setTransport(null);
@@ -134,10 +215,13 @@ export function ChatRoom() {
     });
 
     socket.on(
-      CONNECTION_COUNT_UPDATED_CHANNEL,
-      (payload?: ConnectionCountPayload) => {
-        const parsed = Number(payload?.count ?? 0);
-        setConnectionCount(Number.isFinite(parsed) ? Math.max(0, parsed) : 0);
+      PRESENCE_UPDATED_CHANNEL,
+      (payload?: Partial<PresenceSnapshot>) => {
+        setPresence({
+          users: Array.isArray(payload?.users) ? payload.users : [],
+          totalUsers: Number(payload?.totalUsers ?? 0),
+          totalSockets: Number(payload?.totalSockets ?? 0),
+        });
       }
     );
 
@@ -146,11 +230,7 @@ export function ChatRoom() {
         return;
       }
 
-      const pendingIdx = pendingSelfRef.current.indexOf(payload.message);
-      const isSelf = pendingIdx !== -1;
-      if (isSelf) {
-        pendingSelfRef.current.splice(pendingIdx, 1);
-      }
+      const isSelf = payload.userId === session.user.userId;
 
       setMessages((prev) => {
         if (prev.some((item) => item.id === payload.id)) {
@@ -161,6 +241,8 @@ export function ChatRoom() {
           {
             id: payload.id || crypto.randomUUID(),
             message: payload.message,
+            userId: payload.userId,
+            username: payload.username || "Unknown",
             createdAt: payload.createdAt || new Date().toISOString(),
             port: Number(payload.port) || 0,
             isSelf,
@@ -176,7 +258,7 @@ export function ChatRoom() {
       socket.disconnect();
       socketRef.current = null;
     };
-  }, [endpoint, reconnectSeq]);
+  }, [endpoint, reconnectSeq, session]);
 
   const portCounts = useMemo(() => {
     const counts: Record<number, number> = {};
@@ -188,15 +270,40 @@ export function ChatRoom() {
     return counts;
   }, [messages]);
 
+  const handleAuthenticated = useCallback(
+    (nextSession: AuthSession, targetEndpoint: string) => {
+      window.sessionStorage.setItem(
+        SESSION_STORAGE_KEY,
+        JSON.stringify(nextSession)
+      );
+      setAuthError(null);
+      setStatus("connecting");
+      setErrorMessage(null);
+      setEndpoint(targetEndpoint);
+      setSession(nextSession);
+    },
+    []
+  );
+
+  const handleSignOut = useCallback(() => {
+    window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
+    setSession(null);
+    setMessages([]);
+    setPresence({ users: [], totalUsers: 0, totalSockets: 0 });
+    setSocketId(null);
+    setTransport(null);
+    setStatus("disconnected");
+    setErrorMessage(null);
+    setAuthError(null);
+  }, []);
+
   const handleSelectEndpoint = useCallback(
     (nextUrl: string) => {
       const normalized = normalizeServerUrl(nextUrl);
-      pendingSelfRef.current = [];
       setStatus("connecting");
       setErrorMessage(null);
       setSocketId(null);
       setTransport(null);
-      setConnectionCount(0);
       setHealthcheck({ state: "checking" });
       if (normalized === endpoint) {
         setReconnectSeq((seq) => seq + 1);
@@ -228,10 +335,6 @@ export function ChatRoom() {
       return false;
     }
 
-    if (pendingSelfRef.current.length > 50) {
-      pendingSelfRef.current.shift();
-    }
-    pendingSelfRef.current.push(text);
     socket.emit(NEW_MESSAGE_CHANNEL, { message: text });
     return true;
   }, []);
@@ -239,6 +342,27 @@ export function ChatRoom() {
   const handleClearMessages = useCallback(() => {
     setMessages([]);
   }, []);
+
+  if (isRestoringSession) {
+    return (
+      <div className="flex min-h-dvh items-center justify-center bg-background text-sm text-muted-foreground">
+        Restoring session…
+      </div>
+    );
+  }
+
+  if (!session) {
+    return (
+      <JoinScreen
+        endpoint={endpoint}
+        initialError={authError}
+        isDark={isDark}
+        onToggleTheme={() => setIsDark((prev) => !prev)}
+        onSelectEndpoint={handleSelectEndpoint}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
 
   const statusMeta = getStatusMeta(status);
 
@@ -264,11 +388,14 @@ export function ChatRoom() {
                   variant="secondary"
                   className="hidden font-mono text-[10px] sm:inline-flex"
                 >
-                  Redis Pub/Sub
+                  JWT + Redis Presence
                 </Badge>
               </div>
               <p className="hidden truncate text-xs text-muted-foreground sm:block">
-                Real-time multi-node messaging via Fastify + Socket.IO
+                Signed in as{" "}
+                <span className="font-medium text-foreground">
+                  {session.user.username}
+                </span>
               </p>
             </div>
           </div>
@@ -286,11 +413,23 @@ export function ChatRoom() {
 
             <Badge variant="outline" className="gap-1.5 font-mono">
               <Users className="size-3 text-muted-foreground" />
-              <span>{connectionCount}</span>
+              <span>{presence.totalUsers}</span>
               <span className="hidden text-muted-foreground sm:inline">
                 online
               </span>
             </Badge>
+
+            <Button
+              type="button"
+              variant="outline"
+              size="icon-sm"
+              onClick={handleSignOut}
+              aria-label="Sign out"
+              title="Switch user / Sign out"
+              className="hidden sm:inline-flex"
+            >
+              <LogOut className="size-4" />
+            </Button>
 
             <Button
               type="button"
@@ -327,7 +466,7 @@ export function ChatRoom() {
         </div>
       </header>
 
-      <main className="relative z-10 mx-auto grid min-h-0 w-full max-w-6xl flex-1 grid-cols-1 gap-4 p-3 sm:p-5 lg:grid-cols-[290px_1fr]">
+      <main className="relative z-10 mx-auto grid min-h-0 w-full max-w-6xl flex-1 grid-cols-1 gap-4 p-3 sm:p-5 lg:grid-cols-[300px_1fr]">
         <div
           className={cn(
             "min-h-0 overflow-y-auto lg:block",
@@ -335,11 +474,12 @@ export function ChatRoom() {
           )}
         >
           <ServerSidebar
+            currentUser={session.user}
             endpoint={endpoint}
             status={status}
             socketId={socketId}
             transport={transport}
-            connectionCount={connectionCount}
+            presence={presence}
             messageCount={messages.length}
             portCounts={portCounts}
             healthcheck={healthcheck}
@@ -347,6 +487,7 @@ export function ChatRoom() {
             onReconnect={handleReconnect}
             onCheckHealth={handleCheckHealth}
             onClearMessages={handleClearMessages}
+            onSignOut={handleSignOut}
           />
         </div>
 
