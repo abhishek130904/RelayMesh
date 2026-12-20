@@ -1,35 +1,43 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { useRouter } from "next/navigation";
 import { io, type Socket } from "socket.io-client";
 import {
-  AlertTriangle,
-  Database,
   Hash,
+  Info,
+  Loader2,
   Lock,
-  LogOut,
-  Moon,
-  Radio,
-  RefreshCw,
-  SlidersHorizontal,
-  Sun,
-  Trash2,
-  Users,
-  X,
-  Zap,
+  Menu,
+  WifiOff,
 } from "lucide-react";
-import { cn } from "cn";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useToast } from "@/components/ui/toast";
 import { ChatComposer } from "@/components/chat/chat-composer";
-import { JoinScreen } from "@/components/chat/join-screen";
+import { DetailsPanel } from "@/components/chat/details-panel";
+import { FindPeopleDialog } from "@/components/chat/find-people-dialog";
 import { MessageList } from "@/components/chat/message-list";
-import { ServerSidebar } from "@/components/chat/server-sidebar";
+import { NewRoomModal } from "@/components/chat/new-room-modal";
+import { SettingsDialog } from "@/components/chat/settings-dialog";
+import { WorkspaceSidebar } from "@/components/chat/workspace-sidebar";
 import {
-  getStatusMeta,
+  apiFetch,
+  apiFetchRaw,
+  getAccessToken,
+  getApiBaseUrl,
   normalizeServerUrl,
-} from "@/components/chat/status-helpers";
+  setApiBaseUrl,
+} from "@/lib/api";
+import { useAuth } from "@/lib/auth-context";
 import {
+  DEFAULT_API_URL,
   DM_MESSAGE_CHANNEL,
   JOIN_ROOM_CHANNEL,
   MESSAGE_ACK_CHANNEL,
@@ -41,11 +49,10 @@ import {
   TYPING_CHANNEL,
   getUiConversationKey,
   type ActiveTarget,
-  type AuthSession,
-  type AuthUser,
   type ChatMessage,
   type ConnectionStatus,
-  type HealthcheckState,
+  type DirectoryUser,
+  type DmConversationSummary,
   type HistoryResponse,
   type MessageAttachment,
   type PresenceSnapshot,
@@ -56,15 +63,9 @@ import {
   type ServerDmMessage,
   type ServerRoomMessage,
   type StoredHistoryMessage,
+  type TelemetryEntry,
   type TypingEvent,
 } from "@/types/chat";
-
-const DEFAULT_SOCKET_URL = normalizeServerUrl(
-  process.env.NEXT_PUBLIC_SOCKET_URL || "http://localhost:3001"
-);
-
-const SESSION_STORAGE_KEY = "relaychat_session";
-const DEFAULT_ROOMS = ["general", "engineering", "random"];
 
 const RECEIPT_RANK: Record<ReceiptStatus, number> = {
   sending: 0,
@@ -73,127 +74,91 @@ const RECEIPT_RANK: Record<ReceiptStatus, number> = {
   read: 3,
 };
 
-function upgradeReceipt(
-  current: ReceiptStatus,
-  incoming: ReceiptStatus
-): ReceiptStatus {
-  return RECEIPT_RANK[incoming] > RECEIPT_RANK[current] ? incoming : current;
+function makeClientMsgId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `cm-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function historyToChatMessage(
-  msg: StoredHistoryMessage,
-  currentUserId: string
-): ChatMessage {
-  const isSelf = msg.senderId === currentUserId;
-  const conversationKey =
-    msg.scope === "room"
-      ? `room:${msg.roomId ?? "general"}`
-      : `dm:${isSelf ? (msg.recipientId ?? msg.senderId) : msg.senderId}`;
+function makeTelemetryId(): string {
+  return `tel-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
 
+function mapStoredMessage(
+  msg: StoredHistoryMessage,
+  selfUserId: string,
+  selfDisplayName: string
+): ChatMessage {
+  const isSelf = msg.senderId === selfUserId;
   return {
     id: msg.id,
-    conversationKey,
+    conversationKey: msg.conversationKey,
     scope: msg.scope,
     message: msg.message,
     attachment: msg.attachment ?? null,
     senderId: msg.senderId,
-    senderName: msg.senderUsername,
+    senderName: isSelf ? selfDisplayName : msg.senderUsername,
     createdAt: msg.createdAt,
     port: 0,
     isSelf,
-    receiptStatus: msg.receiptStatus ?? "sent",
+    receiptStatus: msg.receiptStatus,
   };
 }
 
-async function probeHealthcheck(
-  endpoint: string,
-  signal?: AbortSignal
-): Promise<HealthcheckState> {
-  try {
-    const response = await fetch(`${endpoint}/healthcheck`, { signal });
-    const data = (await response.json()) as {
-      status?: string;
-      port?: number;
-      dependencies?: { postgres?: string; redis?: string };
-    };
-    if (!response.ok) {
-      return {
-        state: "error",
-        port: data.port,
-        postgres: data.dependencies?.postgres,
-        redis: data.dependencies?.redis,
-        detail: data.status === "degraded" ? "DB/Redis degraded" : `HTTP ${response.status}`,
-      };
-    }
-    return {
-      state: "ok",
-      port: data.port,
-      postgres: data.dependencies?.postgres,
-      redis: data.dependencies?.redis,
-    };
-  } catch (err) {
-    if (err instanceof DOMException && err.name === "AbortError") {
-      return { state: "idle" };
-    }
-    return {
-      state: "error",
-      detail: "Server unreachable",
-    };
-  }
+export interface ArchitectureBridgeProps {
+  endpoint: string;
+  status: ConnectionStatus;
+  transport: string;
+  socketId: string;
+  activeNodePort: number | null;
+  onlineCount: number;
+  messageCountsByPort: Record<number, number>;
+  telemetry: TelemetryEntry[];
+  onSwitchEndpoint: (url: string) => void;
+  onClearTelemetry: () => void;
 }
 
-async function restoreStoredSession(
-  endpoint: string,
-  signal: AbortSignal
-): Promise<AuthSession | null> {
-  try {
-    const raw = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
-    if (!raw) {
-      return null;
-    }
-    const parsed = JSON.parse(raw) as Partial<AuthSession>;
-    if (!parsed.token || !parsed.user?.userId || !parsed.user?.username) {
-      window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
-      return null;
-    }
-
-    const response = await fetch(`${endpoint}/auth/session`, {
-      headers: {
-        Authorization: `Bearer ${parsed.token}`,
-      },
-      signal,
-    });
-
-    if (!response.ok) {
-      window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
-      return null;
-    }
-
-    return {
-      token: parsed.token,
-      user: parsed.user,
-    };
-  } catch {
-    return null;
-  }
+interface ChatRoomProps {
+  renderHeaderAction?: (bridge: ArchitectureBridgeProps) => ReactNode;
+  renderSidePanel?: (bridge: ArchitectureBridgeProps) => ReactNode;
 }
 
-export function ChatRoom() {
-  const [endpoint, setEndpoint] = useState(DEFAULT_SOCKET_URL);
-  const [session, setSession] = useState<AuthSession | null>(null);
-  const [isRestoringSession, setIsRestoringSession] = useState(true);
-  const [authError, setAuthError] = useState<string | null>(null);
-  const [reconnectSeq, setReconnectSeq] = useState(0);
+export function ChatRoom({
+  renderHeaderAction,
+  renderSidePanel,
+}: ChatRoomProps) {
+  const router = useRouter();
+  const { pushToast } = useToast();
+  const {
+    user,
+    ensureSession,
+    refreshSilently,
+    logout,
+    logoutAll,
+    updateDisplayName,
+  } = useAuth();
+
+  const [authReady, setAuthReady] = useState(false);
+  const [endpoint, setEndpoint] = useState<string>(() =>
+    normalizeServerUrl(DEFAULT_API_URL)
+  );
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [socketId, setSocketId] = useState<string | null>(null);
-  const [transport, setTransport] = useState<string | null>(null);
+  const [transport, setTransport] = useState<string>("—");
+  const [socketId, setSocketId] = useState<string>("");
+  const [activeNodePort, setActiveNodePort] = useState<number | null>(null);
+  const [messageCountsByPort, setMessageCountsByPort] = useState<
+    Record<number, number>
+  >({});
+  const [telemetry, setTelemetry] = useState<TelemetryEntry[]>([]);
+
+  const [rooms, setRooms] = useState<string[]>(["general", "random", "dev"]);
+  const [dms, setDms] = useState<DmConversationSummary[]>([]);
   const [presence, setPresence] = useState<PresenceSnapshot>({
     users: [],
     totalUsers: 0,
     totalSockets: 0,
   });
-  const [rooms, setRooms] = useState<string[]>(DEFAULT_ROOMS);
   const [activeTarget, setActiveTarget] = useState<ActiveTarget>({
     type: "room",
     roomId: "general",
@@ -205,1187 +170,998 @@ export function ChatRoom() {
     {}
   );
   const [hasMoreByKey, setHasMoreByKey] = useState<Record<string, boolean>>({});
-  const [sourceByKey, setSourceByKey] = useState<
-    Record<string, "redis-cache" | "postgres">
-  >({});
+  const [unreadByKey, setUnreadByKey] = useState<Record<string, number>>({});
   const [loadingHistoryKey, setLoadingHistoryKey] = useState<string | null>(
     null
   );
   const [loadingOlderKey, setLoadingOlderKey] = useState<string | null>(null);
-  const [unreadByKey, setUnreadByKey] = useState<Record<string, number>>({});
-  const [dmPeers, setDmPeers] = useState<Record<string, string>>({});
   const [typingByKey, setTypingByKey] = useState<
-    Record<string, Record<string, { username: string; expiresAt: number }>>
+    Record<string, Record<string, string>>
   >({});
-  const [healthcheck, setHealthcheck] = useState<HealthcheckState>({
-    state: "idle",
-  });
-  const [rateLimitWarning, setRateLimitWarning] = useState<string | null>(null);
-  const [isDark, setIsDark] = useState(true);
-  const [showMobilePanel, setShowMobilePanel] = useState(false);
+
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [findPeopleOpen, setFindPeopleOpen] = useState(false);
+  const [newRoomOpen, setNewRoomOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   const socketRef = useRef<Socket | null>(null);
-  const activeKeyRef = useRef<string>(getUiConversationKey(activeTarget));
-  const customRoomsRef = useRef<Set<string>>(new Set());
+  const userRef = useRef(user);
+  const activeTargetRef = useRef<ActiveTarget>(activeTarget);
   const loadedKeysRef = useRef<Set<string>>(new Set());
+  const typingTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(
+    new Map()
+  );
+  const refreshRetryRef = useRef(false);
 
   useEffect(() => {
-    activeKeyRef.current = getUiConversationKey(activeTarget);
+    userRef.current = user;
+  }, [user]);
+
+  useEffect(() => {
+    activeTargetRef.current = activeTarget;
   }, [activeTarget]);
 
-  useEffect(() => {
-    document.documentElement.classList.toggle("dark", isDark);
-  }, [isDark]);
-
-  // Periodically clear expired typing indicators
-  useEffect(() => {
-    const timer = setInterval(() => {
-      const now = Date.now();
-      setTypingByKey((prev) => {
-        let changed = false;
-        const next: typeof prev = {};
-        for (const [key, usersMap] of Object.entries(prev)) {
-          const activeUsers: Record<
-            string,
-            { username: string; expiresAt: number }
-          > = {};
-          for (const [uid, info] of Object.entries(usersMap)) {
-            if (info.expiresAt > now) {
-              activeUsers[uid] = info;
-            } else {
-              changed = true;
-            }
-          }
-          if (Object.keys(activeUsers).length > 0) {
-            next[key] = activeUsers;
-          }
-        }
-        return changed ? next : prev;
-      });
-    }, 1000);
-
-    return () => clearInterval(timer);
+  const recordTelemetry = useCallback((entry: Omit<TelemetryEntry, "id" | "at">) => {
+    setTelemetry((prev) => [
+      {
+        ...entry,
+        id: makeTelemetryId(),
+        at: new Date().toISOString(),
+      },
+      ...prev.slice(0, 29),
+    ]);
   }, []);
 
-  useEffect(() => {
-    const controller = new AbortController();
+  const clearTelemetry = useCallback(() => setTelemetry([]), []);
 
-    void restoreStoredSession(endpoint, controller.signal).then((restored) => {
-      if (!controller.signal.aborted) {
-        if (restored) {
-          setSession(restored);
-        }
-        setIsRestoringSession(false);
+  // Bootstrap session strictly from httpOnly cookie -> in-memory access token.
+  useEffect(() => {
+    let active = true;
+    void ensureSession().then((sessionUser) => {
+      if (!active) return;
+      if (!sessionUser) {
+        router.replace("/login");
+        return;
       }
+      setAuthReady(true);
     });
-
     return () => {
-      controller.abort();
+      active = false;
     };
-    // Only restore session once on initial mount
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ensureSession, router]);
+
+  // Global Ctrl/Cmd+K shortcut for Find People dialog.
+  useEffect(() => {
+    function handleKey(event: KeyboardEvent) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setFindPeopleOpen((prev) => !prev);
+      }
+    }
+    document.addEventListener("keydown", handleKey);
+    return () => document.removeEventListener("keydown", handleKey);
   }, []);
 
-  // Load known users directory whenever authenticated or endpoint changes
-  useEffect(() => {
-    if (!session) {
-      return;
-    }
+  const userId = user?.userId ?? null;
 
-    const controller = new AbortController();
-    void fetch(`${endpoint}/users`, {
-      headers: { Authorization: `Bearer ${session.token}` },
-      signal: controller.signal,
-    })
-      .then((res) => (res.ok ? (res.json() as Promise<{ users: AuthUser[] }>) : null))
+  useEffect(() => {
+    if (!authReady || !userId) return;
+    let cancelled = false;
+    apiFetch<{ dms: DmConversationSummary[] }>("/conversations")
       .then((data) => {
-        if (!data || controller.signal.aborted) {
-          return;
+        if (!cancelled) {
+          setDms(data.dms);
         }
-        setDmPeers((prev) => {
-          const next = { ...prev };
-          for (const u of data.users) {
-            next[u.userId] = u.username;
-          }
-          return next;
-        });
       })
       .catch(() => {
-        // Ignore directory fetch errors while disconnected
+        // Transient fetch failure handled gracefully
       });
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, userId]);
 
-    return () => controller.abort();
-  }, [endpoint, reconnectSeq, session]);
+  const upsertDmSummary = useCallback((summary: DmConversationSummary) => {
+    setDms((prev) => {
+      const filtered = prev.filter((item) => item.peerUserId !== summary.peerUserId);
+      return [summary, ...filtered];
+    });
+  }, []);
 
-  const ackMessagesRead = useCallback(
-    (msgs: ChatMessage[], currentUserId: string) => {
-      const unreadIds = msgs
-        .filter((m) => m.senderId !== currentUserId && m.receiptStatus !== "read")
-        .map((m) => m.id);
-      if (unreadIds.length > 0) {
-        socketRef.current?.emit(MESSAGE_ACK_CHANNEL, {
-          messageIds: unreadIds,
-          status: "read",
-        });
-      }
+  const emitMessageAck = useCallback(
+    (messageIds: string[], ackStatus: "delivered" | "read") => {
+      const socket = socketRef.current;
+      if (!socket || !socket.connected || messageIds.length === 0) return;
+      socket.emit(MESSAGE_ACK_CHANNEL, { messageIds, status: ackStatus });
     },
     []
   );
 
-  // Load initial page of history when switching conversations (cache-aside on server)
-  useEffect(() => {
-    if (!session) {
-      return;
-    }
+  const loadHistory = useCallback(
+    async (target: ActiveTarget, cursor?: string) => {
+      const currentUser = userRef.current;
+      if (!currentUser) return;
 
-    const key = getUiConversationKey(activeTarget);
-    if (loadedKeysRef.current.has(key)) {
-      const existing = messagesByKey[key] ?? [];
-      ackMessagesRead(existing, session.user.userId);
-      return;
-    }
+      const uiKey = getUiConversationKey(target);
+      const path =
+        target.type === "room"
+          ? `/conversations/room/${encodeURIComponent(target.roomId)}/messages`
+          : `/conversations/dm/${encodeURIComponent(target.userId)}/messages`;
+      const query = cursor
+        ? `?limit=30&cursor=${encodeURIComponent(cursor)}`
+        : "?limit=30";
 
-    const controller = new AbortController();
-    const targetId =
-      activeTarget.type === "room" ? activeTarget.roomId : activeTarget.userId;
-
-    void Promise.resolve().then(() => {
-      if (!controller.signal.aborted) {
-        setLoadingHistoryKey(key);
+      if (cursor) {
+        setLoadingOlderKey(uiKey);
+      } else {
+        setLoadingHistoryKey(uiKey);
       }
-    });
 
-    void fetch(
-      `${endpoint}/conversations/${activeTarget.type}/${encodeURIComponent(targetId)}/messages?limit=30`,
-      {
-        headers: { Authorization: `Bearer ${session.token}` },
-        signal: controller.signal,
-      }
-    )
-      .then((res) =>
-        res.ok ? (res.json() as Promise<HistoryResponse>) : null
-      )
-      .then((data) => {
-        if (!data || controller.signal.aborted) {
-          return;
+      try {
+        const res = await apiFetchRaw(`${path}${query}`);
+        const data = (await res.json()) as HistoryResponse;
+        const headerPort = Number(res.headers.get("x-node-port") || data.port || 0);
+        const headerLatency = Number(
+          res.headers.get("x-latency-ms") || data.latencyMs || 0
+        );
+        const source =
+          (res.headers.get("x-cache-status") as "redis-cache" | "postgres") ||
+          data.source;
+
+        if (headerPort > 0) {
+          setActiveNodePort(headerPort);
         }
-        loadedKeysRef.current.add(key);
+
+        recordTelemetry({
+          kind: source === "redis-cache" ? "cache-hit" : "cache-miss",
+          label:
+            source === "redis-cache"
+              ? `Redis cache hit (${target.type === "room" ? `#${target.roomId}` : "DM"})`
+              : `Postgres query (${cursor ? "older page" : "cache miss"})`,
+          latencyMs: headerLatency > 0 ? headerLatency : undefined,
+          port: headerPort > 0 ? headerPort : undefined,
+        });
 
         const mapped = data.messages.map((m) =>
-          historyToChatMessage(m, session.user.userId)
+          mapStoredMessage(m, currentUser.userId, currentUser.displayName)
         );
 
         setMessagesByKey((prev) => {
-          const existing = prev[key] ?? [];
-          const existingIds = new Set(mapped.map((m) => m.id));
-          const liveOnly = existing.filter((m) => !existingIds.has(m.id));
-          return {
-            ...prev,
-            [key]: [...mapped, ...liveOnly],
-          };
+          const existing = prev[uiKey] ?? [];
+          if (!cursor) {
+            const existingIds = new Set(mapped.map((m) => m.id));
+            const liveTail = existing.filter((m) => !existingIds.has(m.id));
+            return { ...prev, [uiKey]: [...mapped, ...liveTail] };
+          }
+          const existingIds = new Set(existing.map((m) => m.id));
+          const older = mapped.filter((m) => !existingIds.has(m.id));
+          return { ...prev, [uiKey]: [...older, ...existing] };
         });
-        setCursorByKey((prev) => ({ ...prev, [key]: data.nextCursor }));
-        setHasMoreByKey((prev) => ({ ...prev, [key]: data.hasMore }));
-        setSourceByKey((prev) => ({ ...prev, [key]: data.source }));
 
-        ackMessagesRead(mapped, session.user.userId);
-      })
-      .catch(() => {
-        // Ignore transient history load errors
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) {
-          setLoadingHistoryKey((curr) => (curr === key ? null : curr));
+        setCursorByKey((prev) => ({ ...prev, [uiKey]: data.nextCursor }));
+        setHasMoreByKey((prev) => ({ ...prev, [uiKey]: data.hasMore }));
+
+        if (!cursor) {
+          const unreadIds = mapped
+            .filter((m) => !m.isSelf && m.receiptStatus !== "read")
+            .map((m) => m.id);
+          if (unreadIds.length > 0) {
+            emitMessageAck(unreadIds, "read");
+          }
         }
-      });
-
-    return () => controller.abort();
-  }, [activeTarget, endpoint, session, ackMessagesRead, messagesByKey]);
-
-  useEffect(() => {
-    if (!session) {
-      return;
-    }
-
-    const controller = new AbortController();
-
-    void probeHealthcheck(endpoint, controller.signal).then((result) => {
-      if (!controller.signal.aborted) {
-        setHealthcheck(result);
+      } catch (err) {
+        if (!cursor) {
+          pushToast(
+            err instanceof Error ? err.message : "Could not load messages.",
+            "error"
+          );
+        }
+      } finally {
+        if (cursor) {
+          setLoadingOlderKey((prev) => (prev === uiKey ? null : prev));
+        } else {
+          setLoadingHistoryKey((prev) => (prev === uiKey ? null : prev));
+        }
       }
-    });
+    },
+    [emitMessageAck, pushToast, recordTelemetry]
+  );
 
+  // Fetch initial history whenever activeTarget changes.
+  useEffect(() => {
+    if (!authReady || !userId) return;
+    const uiKey = getUiConversationKey(activeTarget);
+
+    if (!loadedKeysRef.current.has(uiKey)) {
+      loadedKeysRef.current.add(uiKey);
+      queueMicrotask(() => {
+        void loadHistory(activeTarget);
+      });
+    } else {
+      const existing = messagesByKey[uiKey] ?? [];
+      const unreadIds = existing
+        .filter((m) => !m.isSelf && m.receiptStatus !== "read")
+        .map((m) => m.id);
+      if (unreadIds.length > 0) {
+        emitMessageAck(unreadIds, "read");
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authReady, activeTarget, userId]);
+
+  const appendOrReplaceMessage = useCallback(
+    (uiKey: string, incoming: ChatMessage, clientMsgId?: string) => {
+      setMessagesByKey((prev) => {
+        const list = prev[uiKey] ?? [];
+        const existingIndex = list.findIndex(
+          (m) => m.id === incoming.id || (clientMsgId && m.clientMsgId === clientMsgId)
+        );
+        if (existingIndex >= 0) {
+          const updated = [...list];
+          updated[existingIndex] = { ...updated[existingIndex], ...incoming };
+          return { ...prev, [uiKey]: updated };
+        }
+        return { ...prev, [uiKey]: [...list, incoming] };
+      });
+    },
+    []
+  );
+
+  // Connect Socket.IO with silent refresh on auth expiry.
+  useEffect(() => {
+    if (!authReady || !userId) return;
+    const token = getAccessToken();
+    if (!token) return;
+
+    setApiBaseUrl(endpoint);
     const socket = io(endpoint, {
-      auth: {
-        token: session.token,
-      },
       transports: ["websocket", "polling"],
-      reconnectionAttempts: 10,
-      reconnectionDelay: 1000,
+      withCredentials: true,
+      auth: (cb) => {
+        cb({ token: getAccessToken() || "" });
+      },
+      reconnection: true,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 600,
+      reconnectionDelayMax: 5000,
     });
 
     socketRef.current = socket;
+    const typingTimers = typingTimersRef.current;
 
-    const handleUpgrade = (nextTransport: { name: string }) => {
-      setTransport(nextTransport.name);
-    };
-
-    socket.on("connect", () => {
+    const handleConnect = () => {
+      refreshRetryRef.current = false;
       setStatus("connected");
-      setErrorMessage(null);
-      setSocketId(socket.id ?? null);
+      setSocketId(socket.id ?? "");
       setTransport(socket.io.engine.transport.name);
-      socket.io.engine.on("upgrade", handleUpgrade);
 
-      for (const roomId of customRoomsRef.current) {
-        socket.emit(JOIN_ROOM_CHANNEL, { roomId });
-      }
-    });
-
-    socket.on("disconnect", (reason) => {
-      setStatus("disconnected");
-      setSocketId(null);
-      setTransport(null);
-      if (reason === "io server disconnect") {
-        setErrorMessage("Disconnected by server.");
-      }
-    });
-
-    socket.on("connect_error", (err) => {
-      if (err.message.toLowerCase().includes("unauthorized")) {
-        window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
-        setAuthError("Session expired or invalid. Please sign in again.");
-        setSession(null);
-        setStatus("disconnected");
-        return;
-      }
-
-      setStatus("error");
-      setSocketId(null);
-      setTransport(null);
-      setErrorMessage(err.message || `Cannot connect to ${endpoint}`);
-    });
-
-    socket.on(
-      PRESENCE_UPDATED_CHANNEL,
-      (payload?: Partial<PresenceSnapshot>) => {
-        const users = Array.isArray(payload?.users) ? payload.users : [];
-        setPresence({
-          users,
-          totalUsers: Number(payload?.totalUsers ?? 0),
-          totalSockets: Number(payload?.totalSockets ?? 0),
-        });
-
-        setDmPeers((prev) => {
-          let changed = false;
-          const next = { ...prev };
-          for (const u of users) {
-            if (next[u.userId] !== u.username) {
-              next[u.userId] = u.username;
-              changed = true;
-            }
-          }
-          return changed ? next : prev;
-        });
-      }
-    );
-
-    socket.on(ROOMS_UPDATED_CHANNEL, (payload?: { rooms?: unknown }) => {
-      if (!Array.isArray(payload?.rooms)) {
-        return;
-      }
-      const validRooms = payload.rooms.filter(
-        (item): item is string => typeof item === "string"
-      );
-      if (validRooms.length > 0) {
-        setRooms(validRooms);
-      }
-    });
-
-    const mergeIncomingMessage = (
-      conversationKey: string,
-      incoming: ChatMessage
-    ) => {
-      setMessagesByKey((prev) => {
-        const list = prev[conversationKey] ?? [];
-
-        const existingIdx = list.findIndex((m) => m.id === incoming.id);
-        if (existingIdx !== -1) {
-          const updated = [...list];
-          const existing = updated[existingIdx]!;
-          updated[existingIdx] = {
-            ...existing,
-            port: incoming.port || existing.port,
-            receiptStatus: upgradeReceipt(
-              existing.receiptStatus,
-              incoming.receiptStatus
-            ),
-          };
-          return { ...prev, [conversationKey]: updated };
-        }
-
-        // Replace matching optimistic 'sending' entry if Pub/Sub beats the ack callback
-        if (incoming.isSelf) {
-          const pendingIdx = list.findIndex(
-            (m) =>
-              m.isSelf &&
-              m.receiptStatus === "sending" &&
-              m.message === incoming.message
-          );
-          if (pendingIdx !== -1) {
-            const updated = [...list];
-            updated[pendingIdx] = {
-              ...incoming,
-              receiptStatus: "sent",
-            };
-            return { ...prev, [conversationKey]: updated };
-          }
-        }
-
-        return { ...prev, [conversationKey]: [...list, incoming] };
+      socket.io.engine.on("upgrade", (nextTransport: { name: string }) => {
+        setTransport(nextTransport.name);
       });
+
+      const current = activeTargetRef.current;
+      if (current.type === "room") {
+        socket.emit(JOIN_ROOM_CHANNEL, { roomId: current.roomId });
+      }
     };
 
-    socket.on(ROOM_MESSAGE_CHANNEL, (payload?: ServerRoomMessage) => {
-      if (
-        !payload ||
-        !payload.roomId ||
-        (typeof payload.message !== "string" && !payload.attachment)
-      ) {
+    const handleDisconnect = () => {
+      setStatus("connecting");
+      setTransport("—");
+    };
+
+    const handleConnectError = async (err: Error) => {
+      if (/unauthorized|expired/i.test(err.message) && !refreshRetryRef.current) {
+        refreshRetryRef.current = true;
+        setStatus("connecting");
+        const nextToken = await refreshSilently();
+        if (nextToken) {
+          socket.auth = { token: nextToken };
+          socket.connect();
+          return;
+        }
+        socket.disconnect();
+        router.replace("/login");
         return;
       }
+      setStatus("error");
+    };
 
-      const conversationKey = `room:${payload.roomId}`;
-      const isSelf = payload.userId === session.user.userId;
+    const handlePresence = (snapshot: PresenceSnapshot) => {
+      setPresence(snapshot);
+    };
 
-      mergeIncomingMessage(conversationKey, {
+    const handleRooms = (payload: { rooms: string[] }) => {
+      if (Array.isArray(payload.rooms) && payload.rooms.length > 0) {
+        setRooms(payload.rooms);
+      }
+    };
+
+    const handleRoomMessage = (payload: ServerRoomMessage) => {
+      const currentUser = userRef.current;
+      if (!currentUser) return;
+      const uiKey = `room:${payload.roomId}`;
+      const isSelf = payload.userId === currentUser.userId;
+
+      if (payload.port > 0) {
+        setActiveNodePort(payload.port);
+        setMessageCountsByPort((prev) => ({
+          ...prev,
+          [payload.port]: (prev[payload.port] || 0) + 1,
+        }));
+      }
+
+      recordTelemetry({
+        kind: "pubsub",
+        label: `Redis Pub/Sub · #${payload.roomId}`,
+        port: payload.port,
+      });
+
+      appendOrReplaceMessage(uiKey, {
         id: payload.id,
-        conversationKey,
+        conversationKey: payload.conversationKey,
         scope: "room",
-        message: payload.message ?? "",
+        message: payload.message,
         attachment: payload.attachment ?? null,
         senderId: payload.userId,
-        senderName: payload.username || "Unknown",
-        createdAt: payload.createdAt || new Date().toISOString(),
-        port: Number(payload.port) || 0,
+        senderName: isSelf ? currentUser.displayName : payload.username,
+        createdAt: payload.createdAt,
+        port: payload.port,
         isSelf,
         receiptStatus: payload.receiptStatus ?? "sent",
       });
 
+      const active = activeTargetRef.current;
+      const isViewing = active.type === "room" && active.roomId === payload.roomId;
       if (!isSelf) {
-        const isActive = activeKeyRef.current === conversationKey;
-        socket.emit(MESSAGE_ACK_CHANNEL, {
-          messageIds: [payload.id],
-          status: isActive ? "read" : "delivered",
-        });
-
-        if (!isActive) {
-          setUnreadByKey((prev) => ({
-            ...prev,
-            [conversationKey]: (prev[conversationKey] ?? 0) + 1,
-          }));
+        if (isViewing) {
+          emitMessageAck([payload.id], "read");
+        } else {
+          emitMessageAck([payload.id], "delivered");
+          setUnreadByKey((prev) => ({ ...prev, [uiKey]: (prev[uiKey] || 0) + 1 }));
         }
       }
-    });
+    };
 
-    socket.on(DM_MESSAGE_CHANNEL, (payload?: ServerDmMessage) => {
-      if (
-        !payload ||
-        (typeof payload.message !== "string" && !payload.attachment)
-      ) {
-        return;
-      }
-
-      const isSelf = payload.fromUserId === session.user.userId;
+    const handleDmMessage = (payload: ServerDmMessage) => {
+      const currentUser = userRef.current;
+      if (!currentUser) return;
+      const isSelf = payload.fromUserId === currentUser.userId;
       const peerUserId = isSelf ? payload.toUserId : payload.fromUserId;
-      const conversationKey = `dm:${peerUserId}`;
+      const uiKey = `dm:${peerUserId}`;
 
-      if (!isSelf) {
-        setDmPeers((prev) =>
-          prev[peerUserId] === payload.fromUsername
-            ? prev
-            : { ...prev, [peerUserId]: payload.fromUsername }
-        );
+      if (payload.port > 0) {
+        setActiveNodePort(payload.port);
+        setMessageCountsByPort((prev) => ({
+          ...prev,
+          [payload.port]: (prev[payload.port] || 0) + 1,
+        }));
       }
 
-      mergeIncomingMessage(conversationKey, {
+      recordTelemetry({
+        kind: "pubsub",
+        label: "Redis Pub/Sub · DM",
+        port: payload.port,
+      });
+
+      appendOrReplaceMessage(uiKey, {
         id: payload.id,
-        conversationKey,
+        conversationKey: payload.conversationKey,
         scope: "dm",
-        message: payload.message ?? "",
+        message: payload.message,
         attachment: payload.attachment ?? null,
         senderId: payload.fromUserId,
-        senderName: payload.fromUsername || "Unknown",
-        createdAt: payload.createdAt || new Date().toISOString(),
-        port: Number(payload.port) || 0,
+        senderName: isSelf ? currentUser.displayName : payload.fromUsername,
+        createdAt: payload.createdAt,
+        port: payload.port,
         isSelf,
         receiptStatus: payload.receiptStatus ?? "sent",
       });
 
-      if (!isSelf) {
-        const isActive = activeKeyRef.current === conversationKey;
-        socket.emit(MESSAGE_ACK_CHANNEL, {
-          messageIds: [payload.id],
-          status: isActive ? "read" : "delivered",
-        });
-
-        if (!isActive) {
-          setUnreadByKey((prev) => ({
-            ...prev,
-            [conversationKey]: (prev[conversationKey] ?? 0) + 1,
-          }));
-        }
-      }
-    });
-
-    socket.on(TYPING_CHANNEL, (payload?: TypingEvent) => {
-      if (!payload || payload.userId === session.user.userId) {
-        return;
-      }
-
-      const key =
-        payload.scope === "room" && payload.roomId
-          ? `room:${payload.roomId}`
-          : payload.scope === "dm"
-            ? `dm:${payload.userId}`
-            : null;
-      if (!key) {
-        return;
-      }
-
-      setTypingByKey((prev) => {
-        const current = { ...(prev[key] ?? {}) };
-        if (payload.isTyping) {
-          current[payload.userId] = {
-            username: payload.username,
-            expiresAt: Date.now() + 3500,
-          };
-        } else {
-          delete current[payload.userId];
-        }
-        return { ...prev, [key]: current };
+      setDms((prev) => {
+        const existing = prev.find((item) => item.peerUserId === peerUserId);
+        const peerUsername = isSelf
+          ? existing?.peerUsername || "user"
+          : payload.fromUsername;
+        const peerDisplayName = existing?.peerDisplayName || peerUsername;
+        const updated: DmConversationSummary = {
+          peerUserId,
+          peerUsername,
+          peerDisplayName,
+          lastMessageAt: payload.createdAt,
+          lastMessagePreview:
+            payload.message || (payload.attachment ? "Sent an image" : ""),
+        };
+        return [updated, ...prev.filter((i) => i.peerUserId !== peerUserId)];
       });
-    });
 
-    socket.on(RECEIPT_UPDATED_CHANNEL, (payload?: ReceiptUpdateEvent) => {
-      if (!payload || !Array.isArray(payload.messageIds)) {
-        return;
+      const active = activeTargetRef.current;
+      const isViewing = active.type === "dm" && active.userId === peerUserId;
+      if (!isSelf) {
+        if (isViewing) {
+          emitMessageAck([payload.id], "read");
+        } else {
+          emitMessageAck([payload.id], "delivered");
+          setUnreadByKey((prev) => ({ ...prev, [uiKey]: (prev[uiKey] || 0) + 1 }));
+        }
       }
+    };
+
+    const handleTyping = (event: TypingEvent) => {
+      const currentUser = userRef.current;
+      if (!currentUser || event.userId === currentUser.userId) return;
 
       const uiKey =
-        payload.scope === "room"
-          ? `room:${payload.roomId ?? "general"}`
-          : `dm:${payload.recipientId ?? ""}`;
-      const idSet = new Set(payload.messageIds);
+        event.scope === "room" && event.roomId
+          ? `room:${event.roomId}`
+          : `dm:${event.userId}`;
+      const timerKey = `${uiKey}:${event.userId}`;
+
+      const prevTimer = typingTimers.get(timerKey);
+      if (prevTimer) {
+        clearTimeout(prevTimer);
+        typingTimers.delete(timerKey);
+      }
+
+      if (!event.isTyping) {
+        setTypingByKey((prev) => {
+          const group = prev[uiKey];
+          if (!group || !group[event.userId]) return prev;
+          const nextGroup = { ...group };
+          delete nextGroup[event.userId];
+          return { ...prev, [uiKey]: nextGroup };
+        });
+        return;
+      }
+
+      setTypingByKey((prev) => ({
+        ...prev,
+        [uiKey]: { ...(prev[uiKey] ?? {}), [event.userId]: event.username },
+      }));
+
+      const timer = setTimeout(() => {
+        typingTimers.delete(timerKey);
+        setTypingByKey((prev) => {
+          const group = prev[uiKey];
+          if (!group || !group[event.userId]) return prev;
+          const nextGroup = { ...group };
+          delete nextGroup[event.userId];
+          return { ...prev, [uiKey]: nextGroup };
+        });
+      }, 3500);
+      typingTimers.set(timerKey, timer);
+    };
+
+    const handleReceiptUpdated = (event: ReceiptUpdateEvent) => {
+      const uiKey =
+        event.scope === "room" && event.roomId
+          ? `room:${event.roomId}`
+          : event.recipientId
+            ? `dm:${event.recipientId}`
+            : "";
+      if (!uiKey) return;
+      const targetIds = new Set(event.messageIds);
 
       setMessagesByKey((prev) => {
         const list = prev[uiKey];
-        if (!list) {
-          return prev;
-        }
+        if (!list) return prev;
         let changed = false;
         const updated = list.map((msg) => {
-          if (!idSet.has(msg.id)) {
-            return msg;
-          }
-          const nextStatus = upgradeReceipt(msg.receiptStatus, payload.status);
-          if (nextStatus === msg.receiptStatus) {
+          if (!targetIds.has(msg.id)) return msg;
+          if (RECEIPT_RANK[event.status] <= RECEIPT_RANK[msg.receiptStatus]) {
             return msg;
           }
           changed = true;
-          return { ...msg, receiptStatus: nextStatus };
+          return { ...msg, receiptStatus: event.status };
         });
         return changed ? { ...prev, [uiKey]: updated } : prev;
       });
-    });
+    };
 
-    let rateLimitTimer: ReturnType<typeof setTimeout> | null = null;
-    socket.on(RATE_LIMITED_CHANNEL, (payload?: RateLimitEvent) => {
-      if (!payload?.error) {
-        return;
-      }
-      setRateLimitWarning(payload.error);
-      if (rateLimitTimer) {
-        clearTimeout(rateLimitTimer);
-      }
-      rateLimitTimer = setTimeout(() => {
-        setRateLimitWarning(null);
-      }, Math.max(payload.retryAfterMs || 4000, 3000));
-    });
+    const handleRateLimited = (event: RateLimitEvent) => {
+      pushToast(event.error, "error");
+    };
+
+    socket.on("connect", handleConnect);
+    socket.on("disconnect", handleDisconnect);
+    socket.on("connect_error", handleConnectError);
+    socket.on(PRESENCE_UPDATED_CHANNEL, handlePresence);
+    socket.on(ROOMS_UPDATED_CHANNEL, handleRooms);
+    socket.on(ROOM_MESSAGE_CHANNEL, handleRoomMessage);
+    socket.on(DM_MESSAGE_CHANNEL, handleDmMessage);
+    socket.on(TYPING_CHANNEL, handleTyping);
+    socket.on(RECEIPT_UPDATED_CHANNEL, handleReceiptUpdated);
+    socket.on(RATE_LIMITED_CHANNEL, handleRateLimited);
 
     return () => {
-      controller.abort();
-      if (rateLimitTimer) {
-        clearTimeout(rateLimitTimer);
+      for (const timer of typingTimers.values()) {
+        clearTimeout(timer);
       }
-      socket.io.engine.off("upgrade", handleUpgrade);
-      socket.removeAllListeners();
+      typingTimers.clear();
       socket.disconnect();
       socketRef.current = null;
     };
-  }, [endpoint, reconnectSeq, session]);
+  }, [
+    authReady,
+    userId,
+    endpoint,
+    refreshSilently,
+    router,
+    appendOrReplaceMessage,
+    emitMessageAck,
+    pushToast,
+    recordTelemetry,
+  ]);
 
-  const activeKey = getUiConversationKey(activeTarget);
-  const visibleMessages = useMemo(
-    () => messagesByKey[activeKey] ?? [],
-    [messagesByKey, activeKey]
+  const clearUnread = useCallback((uiKey: string) => {
+    setUnreadByKey((prev) => {
+      if (!prev[uiKey]) return prev;
+      const next = { ...prev };
+      delete next[uiKey];
+      return next;
+    });
+  }, []);
+
+  const handleSelectTarget = useCallback(
+    (target: ActiveTarget) => {
+      clearUnread(getUiConversationKey(target));
+      setActiveTarget(target);
+      if (target.type === "room" && socketRef.current?.connected) {
+        socketRef.current.emit(JOIN_ROOM_CHANNEL, { roomId: target.roomId });
+      }
+    },
+    [clearUnread]
   );
 
-  const activeTypingUsernames = useMemo(() => {
-    const map = typingByKey[activeKey];
-    if (!map) {
-      return [];
-    }
-    return Object.values(map).map((item) => item.username);
-  }, [typingByKey, activeKey]);
-
-  const handleLoadOlder = useCallback(() => {
-    if (!session) {
-      return;
-    }
-    const cursor = cursorByKey[activeKey];
-    if (!cursor || loadingOlderKey === activeKey) {
-      return;
-    }
-
-    const targetId =
-      activeTarget.type === "room" ? activeTarget.roomId : activeTarget.userId;
-    setLoadingOlderKey(activeKey);
-
-    void fetch(
-      `${endpoint}/conversations/${activeTarget.type}/${encodeURIComponent(targetId)}/messages?cursor=${encodeURIComponent(cursor)}&limit=30`,
-      {
-        headers: { Authorization: `Bearer ${session.token}` },
-      }
-    )
-      .then((res) =>
-        res.ok ? (res.json() as Promise<HistoryResponse>) : null
-      )
-      .then((data) => {
-        if (!data) {
-          return;
-        }
-        const older = data.messages.map((m) =>
-          historyToChatMessage(m, session.user.userId)
-        );
-        setMessagesByKey((prev) => {
-          const existing = prev[activeKey] ?? [];
-          const existingIds = new Set(existing.map((m) => m.id));
-          const uniqueOlder = older.filter((m) => !existingIds.has(m.id));
-          return {
-            ...prev,
-            [activeKey]: [...uniqueOlder, ...existing],
-          };
-        });
-        setCursorByKey((prev) => ({ ...prev, [activeKey]: data.nextCursor }));
-        setHasMoreByKey((prev) => ({ ...prev, [activeKey]: data.hasMore }));
-      })
-      .finally(() => {
-        setLoadingOlderKey((curr) => (curr === activeKey ? null : curr));
+  const handleSelectUserForDm = useCallback(
+    (person: DirectoryUser | { userId: string; username: string; displayName?: string }) => {
+      const displayName = person.displayName || person.username;
+      clearUnread(`dm:${person.userId}`);
+      upsertDmSummary({
+        peerUserId: person.userId,
+        peerUsername: person.username,
+        peerDisplayName: displayName,
+        lastMessageAt: new Date().toISOString(),
+        lastMessagePreview: "",
       });
-  }, [activeKey, activeTarget, cursorByKey, endpoint, loadingOlderKey, session]);
+      setActiveTarget({
+        type: "dm",
+        userId: person.userId,
+        username: person.username,
+        displayName,
+      });
+      setDetailsOpen(false);
+    },
+    [clearUnread, upsertDmSummary]
+  );
 
-  const handleSelectTarget = useCallback((nextTarget: ActiveTarget) => {
-    const key = getUiConversationKey(nextTarget);
-    if (nextTarget.type === "room") {
-      customRoomsRef.current.add(nextTarget.roomId);
-      socketRef.current?.emit(JOIN_ROOM_CHANNEL, { roomId: nextTarget.roomId });
-    }
-    setActiveTarget(nextTarget);
-    setUnreadByKey((prev) => {
-      if (!prev[key]) {
-        return prev;
+  const handleCreateRoom = useCallback(
+    async (roomId: string): Promise<{ ok: boolean; error?: string }> => {
+      const socket = socketRef.current;
+      if (!socket || !socket.connected) {
+        return { ok: false, error: "Not connected to server." };
       }
-      const next = { ...prev };
-      delete next[key];
-      return next;
-    });
-    setShowMobilePanel(false);
-  }, []);
 
-  const handleCreateOrJoinRoom = useCallback((roomId: string) => {
-    customRoomsRef.current.add(roomId);
-    socketRef.current?.emit(
-      JOIN_ROOM_CHANNEL,
-      { roomId },
-      (ack?: { ok: boolean; roomId?: string }) => {
-        if (ack?.ok && ack.roomId) {
-          setRooms((prev) =>
-            prev.includes(ack.roomId!) ? prev : [...prev, ack.roomId!]
-          );
-        }
-      }
-    );
-    const key = `room:${roomId}`;
-    setActiveTarget({ type: "room", roomId });
-    setUnreadByKey((prev) => {
-      if (!prev[key]) {
-        return prev;
-      }
-      const next = { ...prev };
-      delete next[key];
-      return next;
-    });
-    setShowMobilePanel(false);
-  }, []);
-
-  const handleAuthenticated = useCallback(
-    (nextSession: AuthSession, targetEndpoint: string) => {
-      window.sessionStorage.setItem(
-        SESSION_STORAGE_KEY,
-        JSON.stringify(nextSession)
-      );
-      loadedKeysRef.current.clear();
-      setAuthError(null);
-      setStatus("connecting");
-      setErrorMessage(null);
-      setEndpoint(targetEndpoint);
-      setSession(nextSession);
+      return new Promise((resolve) => {
+        socket.emit(
+          JOIN_ROOM_CHANNEL,
+          { roomId },
+          (res: { ok: boolean; roomId?: string; error?: string }) => {
+            if (res.ok && res.roomId) {
+              setActiveTarget({ type: "room", roomId: res.roomId });
+            }
+            resolve(res);
+          }
+        );
+      });
     },
     []
   );
 
-  const handleSignOut = useCallback(() => {
-    window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
-    customRoomsRef.current.clear();
-    loadedKeysRef.current.clear();
-    setSession(null);
-    setMessagesByKey({});
-    setCursorByKey({});
-    setHasMoreByKey({});
-    setSourceByKey({});
-    setUnreadByKey({});
-    setTypingByKey({});
-    setDmPeers({});
-    setPresence({ users: [], totalUsers: 0, totalSockets: 0 });
-    setSocketId(null);
-    setTransport(null);
-    setStatus("disconnected");
-    setErrorMessage(null);
-    setAuthError(null);
-  }, []);
+  const uploadAttachment = useCallback(
+    async (file: File): Promise<MessageAttachment> => {
+      const start = performance.now();
+      const presign = await apiFetch<PresignUploadResponse>("/uploads/presign", {
+        method: "POST",
+        body: JSON.stringify({
+          filename: file.name,
+          contentType: file.type,
+          sizeBytes: file.size,
+        }),
+      });
 
-  const handleSelectEndpoint = useCallback(
-    (nextUrl: string) => {
-      const normalized = normalizeServerUrl(nextUrl);
-      loadedKeysRef.current.clear();
-      setStatus("connecting");
-      setErrorMessage(null);
-      setSocketId(null);
-      setTransport(null);
-      setHealthcheck({ state: "checking" });
-      if (normalized === endpoint) {
-        setReconnectSeq((seq) => seq + 1);
-      } else {
-        setEndpoint(normalized);
+      const putRes = await fetch(presign.uploadUrl, {
+        method: "PUT",
+        headers: { "Content-Type": file.type },
+        body: file,
+      });
+      if (!putRes.ok) {
+        throw new Error(`Image upload failed (${putRes.status}).`);
       }
-      setShowMobilePanel(false);
+
+      recordTelemetry({
+        kind: "upload",
+        label: "Presigned S3/MinIO upload",
+        detail: `${(file.size / 1024).toFixed(1)} KB`,
+        latencyMs: Number((performance.now() - start).toFixed(1)),
+      });
+
+      return {
+        key: presign.key,
+        url: presign.publicUrl,
+        contentType: presign.contentType,
+        filename: presign.filename,
+        sizeBytes: presign.sizeBytes,
+      };
     },
-    [endpoint]
+    [recordTelemetry]
   );
-
-  const handleReconnect = useCallback(() => {
-    setStatus("connecting");
-    setErrorMessage(null);
-    setHealthcheck({ state: "checking" });
-    setReconnectSeq((seq) => seq + 1);
-  }, []);
-
-  const handleCheckHealth = useCallback(() => {
-    setHealthcheck({ state: "checking" });
-    void probeHealthcheck(endpoint).then((result) => {
-      setHealthcheck(result);
-    });
-  }, [endpoint]);
 
   const handleSendMessage = useCallback(
     async (text: string, file?: File | null): Promise<boolean> => {
       const socket = socketRef.current;
-      if (!socket || !socket.connected || !session) {
-        return false;
-      }
+      const currentUser = userRef.current;
+      if (!socket || !socket.connected || !currentUser) return false;
 
-      let attachment: MessageAttachment | null = null;
+      let attachment: MessageAttachment | undefined;
       if (file) {
         try {
-          const presignRes = await fetch(`${endpoint}/uploads/presign`, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${session.token}`,
-            },
-            body: JSON.stringify({
-              filename: file.name,
-              contentType: file.type,
-              sizeBytes: file.size,
-            }),
-          });
-
-          const presignData = (await presignRes.json()) as Partial<PresignUploadResponse> & {
-            error?: string;
-          };
-
-          if (!presignRes.ok || !presignData.uploadUrl || !presignData.publicUrl) {
-            setRateLimitWarning(
-              presignData.error || "Failed to obtain upload URL."
-            );
-            return false;
-          }
-
-          const uploadRes = await fetch(presignData.uploadUrl, {
-            method: "PUT",
-            headers: {
-              "Content-Type": file.type,
-            },
-            body: file,
-          });
-
-          if (!uploadRes.ok) {
-            setRateLimitWarning(
-              `Direct object storage upload failed (${uploadRes.status}).`
-            );
-            return false;
-          }
-
-          attachment = {
-            key: presignData.key!,
-            url: presignData.publicUrl,
-            contentType: presignData.contentType!,
-            filename: presignData.filename!,
-            sizeBytes: presignData.sizeBytes!,
-          };
-        } catch {
-          setRateLimitWarning("Image upload failed — object storage unreachable.");
+          attachment = await uploadAttachment(file);
+        } catch (err) {
+          pushToast(
+            err instanceof Error ? err.message : "Image upload failed.",
+            "error"
+          );
           return false;
         }
       }
 
-      const clientMsgId = crypto.randomUUID();
-      const targetKey = getUiConversationKey(activeTarget);
+      const target = activeTargetRef.current;
+      const uiKey = getUiConversationKey(target);
+      const clientMsgId = makeClientMsgId();
+      const optimisticId = `tmp:${clientMsgId}`;
+      const start = performance.now();
 
-      const optimistic: ChatMessage = {
-        id: clientMsgId,
-        clientMsgId,
-        conversationKey: targetKey,
-        scope: activeTarget.type,
-        message: text,
-        attachment,
-        senderId: session.user.userId,
-        senderName: session.user.username,
-        createdAt: new Date().toISOString(),
-        port: 0,
-        isSelf: true,
-        receiptStatus: "sending",
-      };
+      appendOrReplaceMessage(
+        uiKey,
+        {
+          id: optimisticId,
+          clientMsgId,
+          conversationKey: uiKey,
+          scope: target.type,
+          message: text,
+          attachment: attachment ?? null,
+          senderId: currentUser.userId,
+          senderName: currentUser.displayName,
+          createdAt: new Date().toISOString(),
+          port: activeNodePort ?? 0,
+          isSelf: true,
+          receiptStatus: "sending",
+        },
+        clientMsgId
+      );
 
-      setMessagesByKey((prev) => ({
-        ...prev,
-        [targetKey]: [...(prev[targetKey] ?? []), optimistic],
-      }));
+      return new Promise((resolve) => {
+        const event = target.type === "room" ? ROOM_MESSAGE_CHANNEL : DM_MESSAGE_CHANNEL;
+        const payload =
+          target.type === "room"
+            ? {
+                roomId: target.roomId,
+                message: text,
+                clientMsgId,
+                ...(attachment ? { attachment } : {}),
+              }
+            : {
+                toUserId: target.userId,
+                message: text,
+                clientMsgId,
+                ...(attachment ? { attachment } : {}),
+              };
 
-      const handleAck = (ack?: {
-        ok: boolean;
-        id?: string;
-        createdAt?: string;
-        error?: string;
-        rateLimited?: boolean;
-      }) => {
-        if (!ack?.ok || !ack.id) {
-          setMessagesByKey((prev) => ({
-            ...prev,
-            [targetKey]: (prev[targetKey] ?? []).filter(
-              (m) => m.id !== clientMsgId
-            ),
-          }));
-          if (ack?.error) {
-            setRateLimitWarning(ack.error);
-          }
-          return;
-        }
-        setMessagesByKey((prev) => {
-          const list = prev[targetKey] ?? [];
-          const hasCanonical = list.some((m) => m.id === ack.id);
-          if (hasCanonical) {
-            return {
-              ...prev,
-              [targetKey]: list
-                .filter((m) => m.id !== clientMsgId)
-                .map((m) =>
-                  m.id === ack.id
-                    ? {
-                        ...m,
-                        receiptStatus: upgradeReceipt(m.receiptStatus, "sent"),
-                      }
-                    : m
+        socket.emit(
+          event,
+          payload,
+          (ack: {
+            ok: boolean;
+            id?: string;
+            createdAt?: string;
+            error?: string;
+          }) => {
+            if (!ack?.ok) {
+              setMessagesByKey((prev) => ({
+                ...prev,
+                [uiKey]: (prev[uiKey] ?? []).filter(
+                  (m) => m.clientMsgId !== clientMsgId
                 ),
-            };
+              }));
+              pushToast(ack?.error || "Message failed to send.", "error");
+              resolve(false);
+              return;
+            }
+
+            recordTelemetry({
+              kind: "db-write",
+              label: `Saved to Postgres (${target.type === "room" ? `#${target.roomId}` : "DM"})`,
+              latencyMs: Number((performance.now() - start).toFixed(1)),
+              port: activeNodePort ?? undefined,
+            });
+
+            if (ack.id) {
+              setMessagesByKey((prev) => {
+                const list = prev[uiKey] ?? [];
+                const alreadyArrived = list.some((m) => m.id === ack.id);
+                if (alreadyArrived) {
+                  return {
+                    ...prev,
+                    [uiKey]: list.filter((m) => m.id !== optimisticId),
+                  };
+                }
+                return {
+                  ...prev,
+                  [uiKey]: list.map((m) =>
+                    m.id === optimisticId
+                      ? {
+                          ...m,
+                          id: ack.id!,
+                          createdAt: ack.createdAt || m.createdAt,
+                          receiptStatus:
+                            m.receiptStatus === "sending" ? "sent" : m.receiptStatus,
+                        }
+                      : m
+                  ),
+                };
+              });
+            }
+            resolve(true);
           }
-          return {
-            ...prev,
-            [targetKey]: list.map((m) =>
-              m.id === clientMsgId
-                ? {
-                    ...m,
-                    id: ack.id!,
-                    createdAt: ack.createdAt ?? m.createdAt,
-                    receiptStatus: upgradeReceipt(m.receiptStatus, "sent"),
-                  }
-                : m
-            ),
-          };
-        });
-      };
-
-      if (activeTarget.type === "room") {
-        socket.emit(
-          ROOM_MESSAGE_CHANNEL,
-          {
-            roomId: activeTarget.roomId,
-            message: text,
-            attachment,
-            clientMsgId,
-          },
-          handleAck
         );
-      } else {
-        socket.emit(
-          DM_MESSAGE_CHANNEL,
-          {
-            toUserId: activeTarget.userId,
-            message: text,
-            attachment,
-            clientMsgId,
-          },
-          handleAck
-        );
-      }
-      return true;
-    },
-    [activeTarget, endpoint, session]
-  );
-
-  const handleTypingChange = useCallback(
-    (isTyping: boolean) => {
-      const socket = socketRef.current;
-      if (!socket || !socket.connected) {
-        return;
-      }
-      socket.emit(TYPING_CHANNEL, {
-        scope: activeTarget.type,
-        targetId:
-          activeTarget.type === "room"
-            ? activeTarget.roomId
-            : activeTarget.userId,
-        isTyping,
       });
     },
-    [activeTarget]
+    [
+      activeNodePort,
+      appendOrReplaceMessage,
+      pushToast,
+      recordTelemetry,
+      uploadAttachment,
+    ]
   );
 
-  const handleClearConversation = useCallback(() => {
-    setMessagesByKey((prev) => ({ ...prev, [activeKey]: [] }));
-  }, [activeKey]);
+  const handleTypingChange = useCallback((isTyping: boolean) => {
+    const socket = socketRef.current;
+    if (!socket || !socket.connected) return;
+    const target = activeTargetRef.current;
+    socket.emit(TYPING_CHANNEL, {
+      scope: target.type,
+      targetId: target.type === "room" ? target.roomId : target.userId,
+      isTyping,
+    });
+  }, []);
 
-  if (isRestoringSession) {
+  const handleLoadOlder = useCallback(() => {
+    const uiKey = getUiConversationKey(activeTargetRef.current);
+    const cursor = cursorByKey[uiKey];
+    if (!cursor || loadingOlderKey === uiKey) return;
+    void loadHistory(activeTargetRef.current, cursor);
+  }, [cursorByKey, loadingOlderKey, loadHistory]);
+
+  const handleSignOut = useCallback(async () => {
+    await logout();
+    router.replace("/login");
+  }, [logout, router]);
+
+  const handleLogoutAll = useCallback(async () => {
+    await logoutAll();
+    router.replace("/login");
+  }, [logoutAll, router]);
+
+  const handleSwitchEndpoint = useCallback((nextUrl: string) => {
+    const normalized = normalizeServerUrl(nextUrl);
+    setStatus("connecting");
+    setEndpoint(normalized);
+  }, []);
+
+  const onlineUserIds = useMemo(
+    () => new Set(presence.users.map((u) => u.userId)),
+    [presence.users]
+  );
+
+  const activeKey = getUiConversationKey(activeTarget);
+  const activeMessages = messagesByKey[activeKey] ?? [];
+  const activeHasMore = Boolean(hasMoreByKey[activeKey]);
+  const activeTyping = useMemo(
+    () => Object.values(typingByKey[activeKey] ?? {}),
+    [typingByKey, activeKey]
+  );
+
+  const bridge = useMemo<ArchitectureBridgeProps>(
+    () => ({
+      endpoint: getApiBaseUrl() || endpoint,
+      status,
+      transport,
+      socketId,
+      activeNodePort,
+      onlineCount: presence.totalUsers,
+      messageCountsByPort,
+      telemetry,
+      onSwitchEndpoint: handleSwitchEndpoint,
+      onClearTelemetry: clearTelemetry,
+    }),
+    [
+      endpoint,
+      status,
+      transport,
+      socketId,
+      activeNodePort,
+      presence.totalUsers,
+      messageCountsByPort,
+      telemetry,
+      handleSwitchEndpoint,
+      clearTelemetry,
+    ]
+  );
+
+  if (!authReady || !user) {
     return (
-      <div className="flex min-h-dvh items-center justify-center bg-background text-sm text-muted-foreground">
-        Restoring session…
+      <div className="flex h-screen items-center justify-center bg-background text-muted-foreground">
+        <div className="flex items-center gap-2 text-sm">
+          <Loader2 className="size-4 animate-spin" />
+          <span>Loading RelayChat…</span>
+        </div>
       </div>
     );
   }
 
-  if (!session) {
-    return (
-      <JoinScreen
-        endpoint={endpoint}
-        initialError={authError}
-        isDark={isDark}
-        onToggleTheme={() => setIsDark((prev) => !prev)}
-        onSelectEndpoint={handleSelectEndpoint}
-        onAuthenticated={handleAuthenticated}
-      />
-    );
-  }
-
-  const statusMeta = getStatusMeta(status);
-  const isActiveDmOnline =
-    activeTarget.type === "dm" &&
-    presence.users.some((u) => u.userId === activeTarget.userId);
-  const historySource = sourceByKey[activeKey];
+  const peerOnline =
+    activeTarget.type === "dm" && onlineUserIds.has(activeTarget.userId);
 
   return (
-    <div className="relative flex h-dvh flex-col overflow-hidden bg-background text-foreground">
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_top,oklch(0.65_0.15_160/0.08),transparent_55%)] dark:bg-[radial-gradient(ellipse_at_top,oklch(0.65_0.15_160/0.12),transparent_55%)]"
+    <div className="flex h-screen w-full overflow-hidden bg-background text-foreground">
+      <WorkspaceSidebar
+        user={user}
+        rooms={rooms}
+        dms={dms}
+        activeTarget={activeTarget}
+        unreadByKey={unreadByKey}
+        onlineUserIds={onlineUserIds}
+        onSelectTarget={handleSelectTarget}
+        onOpenNewRoom={() => setNewRoomOpen(true)}
+        onOpenFindPeople={() => setFindPeopleOpen(true)}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onSignOut={handleSignOut}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
       />
 
-      <header className="relative z-10 shrink-0 border-b border-border/80 bg-card/75 backdrop-blur-md">
-        <div className="mx-auto flex h-14 w-full max-w-6xl items-center justify-between gap-3 px-4 sm:px-6">
-          <div className="flex min-w-0 items-center gap-3">
-            <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-xs">
-              <Radio className="size-4" />
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h1 className="truncate text-sm font-semibold tracking-tight sm:text-base">
-                  RelayChat
-                </h1>
-                <Badge
-                  variant="secondary"
-                  className="hidden font-mono text-[10px] sm:inline-flex"
-                >
-                  Postgres + Redis Cache
-                </Badge>
-              </div>
-              <p className="hidden truncate text-xs text-muted-foreground sm:block">
-                Signed in as{" "}
-                <span className="font-medium text-foreground">
-                  {session.user.username}
-                </span>
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <Badge
-              variant="outline"
-              className={cn("hidden sm:inline-flex", statusMeta.badgeClass)}
-            >
-              <span
-                className={cn("size-1.5 rounded-full", statusMeta.dotClass)}
-              />
-              {statusMeta.label}
-            </Badge>
-
-            <Badge variant="outline" className="gap-1.5 font-mono">
-              <Users className="size-3 text-muted-foreground" />
-              <span>{presence.totalUsers}</span>
-              <span className="hidden text-muted-foreground sm:inline">
-                online
-              </span>
-            </Badge>
-
+      <main className="flex min-w-0 flex-1 flex-col">
+        <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border bg-background px-3 sm:px-4">
+          <div className="flex min-w-0 items-center gap-2.5">
             <Button
               type="button"
-              variant="outline"
+              variant="ghost"
               size="icon-sm"
-              onClick={handleSignOut}
-              aria-label="Sign out"
-              title="Switch user / Sign out"
-              className="hidden sm:inline-flex"
+              className="md:hidden"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="Open navigation menu"
             >
-              <LogOut className="size-4" />
+              <Menu className="size-4" strokeWidth={1.5} />
             </Button>
 
-            <Button
-              type="button"
-              variant="outline"
-              size="icon-sm"
-              onClick={() => setIsDark((prev) => !prev)}
-              aria-label={
-                isDark ? "Switch to light theme" : "Switch to dark theme"
-              }
-              title={isDark ? "Switch to light theme" : "Switch to dark theme"}
-            >
-              {isDark ? (
-                <Sun className="size-4" />
-              ) : (
-                <Moon className="size-4" />
-              )}
-            </Button>
-
-            <Button
-              type="button"
-              variant="outline"
-              size="icon-sm"
-              onClick={() => setShowMobilePanel((prev) => !prev)}
-              aria-label="Toggle cluster panel"
-              className="lg:hidden"
-            >
-              {showMobilePanel ? (
-                <X className="size-4" />
-              ) : (
-                <SlidersHorizontal className="size-4" />
-              )}
-            </Button>
-          </div>
-        </div>
-      </header>
-
-      <main className="relative z-10 mx-auto grid min-h-0 w-full max-w-6xl flex-1 grid-cols-1 gap-4 p-3 sm:p-5 lg:grid-cols-[310px_1fr]">
-        <div
-          className={cn(
-            "min-h-0 overflow-y-auto pr-0.5 lg:block",
-            showMobilePanel ? "block" : "hidden"
-          )}
-        >
-          <ServerSidebar
-            currentUser={session.user}
-            endpoint={endpoint}
-            status={status}
-            socketId={socketId}
-            transport={transport}
-            presence={presence}
-            rooms={rooms}
-            dmPeers={dmPeers}
-            activeTarget={activeTarget}
-            unreadByKey={unreadByKey}
-            activeMessageCount={visibleMessages.length}
-            healthcheck={healthcheck}
-            onSelectTarget={handleSelectTarget}
-            onCreateOrJoinRoom={handleCreateOrJoinRoom}
-            onSelectEndpoint={handleSelectEndpoint}
-            onReconnect={handleReconnect}
-            onCheckHealth={handleCheckHealth}
-            onClearConversation={handleClearConversation}
-            onSignOut={handleSignOut}
-          />
-        </div>
-
-        <section
-          className={cn(
-            "flex min-h-0 flex-col overflow-hidden rounded-2xl border border-border/80 bg-card/85 shadow-sm backdrop-blur-sm",
-            showMobilePanel ? "hidden lg:flex" : "flex"
-          )}
-        >
-          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/80 px-4 py-3 sm:px-6">
             <div className="flex min-w-0 items-center gap-2">
-              {activeTarget.type === "dm" ? (
-                <>
-                  <Lock className="size-4 shrink-0 text-emerald-500" />
-                  <span className="truncate text-sm font-semibold">
-                    {activeTarget.username}
-                  </span>
-                  <Badge
-                    variant="outline"
-                    className={cn(
-                      "font-mono text-[10px]",
-                      isActiveDmOnline
-                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300"
-                        : "text-muted-foreground"
-                    )}
-                  >
-                    {isActiveDmOnline ? "online" : "offline"}
-                  </Badge>
-                </>
+              {activeTarget.type === "room" ? (
+                <Hash
+                  className="size-4 shrink-0 text-muted-foreground"
+                  strokeWidth={1.5}
+                />
               ) : (
-                <>
-                  <Hash className="size-4 shrink-0 text-muted-foreground" />
-                  <span className="truncate font-mono text-xs font-semibold sm:text-sm">
-                    {activeTarget.roomId}
-                  </span>
-                </>
+                <Lock
+                  className="size-3.5 shrink-0 text-muted-foreground"
+                  strokeWidth={1.5}
+                />
               )}
-
-              {historySource && (
-                <Badge
-                  variant="outline"
-                  title="Initial history load source (cache-aside)"
-                  className={cn(
-                    "hidden gap-1 font-mono text-[10px] sm:inline-flex",
-                    historySource === "redis-cache"
-                      ? "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300"
-                      : "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300"
-                  )}
-                >
-                  {historySource === "redis-cache" ? (
-                    <Zap className="size-2.5" />
-                  ) : (
-                    <Database className="size-2.5" />
-                  )}
-                  {historySource}
-                </Badge>
-              )}
+              <h1 className="truncate text-sm font-semibold">
+                {activeTarget.type === "room"
+                  ? activeTarget.roomId
+                  : activeTarget.displayName || activeTarget.username}
+              </h1>
             </div>
 
-            <div className="flex items-center gap-1.5">
-              <Button
-                type="button"
-                variant="ghost"
-                size="xs"
-                onClick={handleReconnect}
-                className="lg:hidden"
-              >
-                <RefreshCw className="size-3" />
-                Reconnect
-              </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="xs"
-                onClick={handleClearConversation}
-                disabled={visibleMessages.length === 0}
-                className="text-muted-foreground hover:text-destructive"
-              >
-                <Trash2 className="size-3" />
-                <span className="hidden sm:inline">Clear</span>
-              </Button>
-            </div>
+            <span className="hidden items-center gap-1.5 text-xs text-muted-foreground sm:inline-flex">
+              <span
+                aria-hidden="true"
+                className={
+                  activeTarget.type === "room" || peerOnline
+                    ? "size-1.5 rounded-full bg-success"
+                    : "size-1.5 rounded-full bg-muted-foreground/50"
+                }
+              />
+              {activeTarget.type === "room"
+                ? `${presence.totalUsers} online`
+                : peerOnline
+                  ? "Online"
+                  : "Offline"}
+            </span>
           </div>
 
-          {status === "error" && (
-            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 sm:px-6 dark:text-rose-300">
-              <div className="flex min-w-0 items-center gap-2">
-                <AlertTriangle className="size-4 shrink-0" />
-                <p className="truncate">
-                  {errorMessage || `Cannot connect to ${endpoint}`}. Ensure the
-                  server is running (`pnpm dev` or `docker compose up -d`).
-                </p>
-              </div>
-              <Button
-                type="button"
-                size="xs"
-                variant="outline"
-                onClick={handleReconnect}
-                className="shrink-0 border-rose-500/40 bg-transparent hover:bg-rose-500/15"
-              >
-                Retry
-              </Button>
-            </div>
-          )}
+          <div className="flex items-center gap-1.5">
+            {renderHeaderAction?.(bridge)}
+            <Button
+              type="button"
+              variant={detailsOpen ? "secondary" : "ghost"}
+              size="icon-sm"
+              onClick={() => setDetailsOpen((prev) => !prev)}
+              aria-label={detailsOpen ? "Hide details" : "Show details"}
+              aria-pressed={detailsOpen}
+            >
+              <Info className="size-4" strokeWidth={1.5} />
+            </Button>
+          </div>
+        </header>
 
-          {rateLimitWarning && (
-            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-800 sm:px-6 dark:text-amber-300">
-              <div className="flex min-w-0 items-center gap-2">
-                <AlertTriangle className="size-4 shrink-0" />
-                <p className="truncate">{rateLimitWarning}</p>
-              </div>
-              <Button
-                type="button"
-                size="icon-xs"
-                variant="ghost"
-                onClick={() => setRateLimitWarning(null)}
-                aria-label="Dismiss rate limit warning"
-              >
-                <X className="size-3.5" />
-              </Button>
-            </div>
-          )}
+        {status !== "connected" && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex items-center justify-center gap-2 border-b border-warning/25 bg-warning-soft px-4 py-1.5 text-xs font-medium text-warning-soft-foreground"
+          >
+            <WifiOff className="size-3.5" strokeWidth={1.5} />
+            <span>
+              {status === "error"
+                ? "Connection lost. Retrying automatically…"
+                : "Reconnecting…"}
+            </span>
+          </div>
+        )}
 
-          <MessageList
-            activeTarget={activeTarget}
-            messages={visibleMessages}
-            status={status}
-            hasMore={Boolean(hasMoreByKey[activeKey])}
-            isLoadingHistory={loadingHistoryKey === activeKey}
-            isLoadingOlder={loadingOlderKey === activeKey}
-            onLoadOlder={handleLoadOlder}
-            onQuickSend={(text) => {
-              void handleSendMessage(text);
-            }}
-          />
+        <MessageList
+          activeTarget={activeTarget}
+          messages={activeMessages}
+          hasMore={activeHasMore}
+          isLoadingHistory={loadingHistoryKey === activeKey}
+          isLoadingOlder={loadingOlderKey === activeKey}
+          onLoadOlder={handleLoadOlder}
+        />
 
-          <ChatComposer
-            status={status}
-            endpoint={endpoint}
-            activeTarget={activeTarget}
-            typingUsernames={activeTypingUsernames}
-            onSendMessage={handleSendMessage}
-            onTypingChange={handleTypingChange}
-          />
-        </section>
+        <ChatComposer
+          status={status}
+          activeTarget={activeTarget}
+          typingUsernames={activeTyping}
+          onSendMessage={handleSendMessage}
+          onTypingChange={handleTypingChange}
+        />
       </main>
+
+      <DetailsPanel
+        open={detailsOpen}
+        onClose={() => setDetailsOpen(false)}
+        activeTarget={activeTarget}
+        currentUser={user}
+        onlineUsers={presence.users}
+        onStartDm={(person) => handleSelectUserForDm(person)}
+      />
+
+      {renderSidePanel?.(bridge)}
+
+      <FindPeopleDialog
+        open={findPeopleOpen}
+        onClose={() => setFindPeopleOpen(false)}
+        onlineUserIds={onlineUserIds}
+        onSelectUser={handleSelectUserForDm}
+      />
+
+      <NewRoomModal
+        open={newRoomOpen}
+        onClose={() => setNewRoomOpen(false)}
+        onCreateRoom={handleCreateRoom}
+      />
+
+      <SettingsDialog
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        user={user}
+        onUpdateDisplayName={updateDisplayName}
+        onLogoutAll={handleLogoutAll}
+      />
     </div>
   );
 }

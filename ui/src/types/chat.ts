@@ -17,14 +17,35 @@ export type ConnectionStatus =
 
 export type ReceiptStatus = "sending" | "sent" | "delivered" | "read";
 
-export interface AuthUser {
+export interface PublicUser {
   userId: string;
   username: string;
+  displayName: string;
+  email: string | null;
+  isGuest: boolean;
+  guestExpiresAt: string | null;
+  createdAt: string;
+  lastLoginAt: string | null;
 }
 
-export interface AuthSession {
-  token: string;
-  user: AuthUser;
+export interface DirectoryUser {
+  userId: string;
+  username: string;
+  displayName: string;
+}
+
+export interface DmConversationSummary {
+  peerUserId: string;
+  peerUsername: string;
+  peerDisplayName: string;
+  lastMessageAt: string;
+  lastMessagePreview: string;
+}
+
+export interface AuthResponse {
+  accessToken: string;
+  expiresIn: number;
+  user: PublicUser;
 }
 
 export interface OnlineUser {
@@ -42,7 +63,7 @@ export interface PresenceSnapshot {
 
 export type ActiveTarget =
   | { type: "room"; roomId: string }
-  | { type: "dm"; userId: string; username: string };
+  | { type: "dm"; userId: string; username: string; displayName?: string };
 
 export interface MessageAttachment {
   key: string;
@@ -109,6 +130,8 @@ export interface HistoryResponse {
   nextCursor: string | null;
   hasMore: boolean;
   source: "redis-cache" | "postgres";
+  latencyMs?: number;
+  port?: number;
 }
 
 export interface TypingEvent {
@@ -152,6 +175,16 @@ export interface ChatMessage {
   receiptStatus: ReceiptStatus;
 }
 
+export interface TelemetryEntry {
+  id: string;
+  at: string;
+  kind: "cache-hit" | "cache-miss" | "db-write" | "pubsub" | "upload";
+  label: string;
+  detail?: string;
+  latencyMs?: number;
+  port?: number;
+}
+
 export interface HealthcheckState {
   state: "idle" | "checking" | "ok" | "error";
   port?: number;
@@ -167,20 +200,26 @@ export interface ServerPreset {
 }
 
 const RAW_SOCKET_URL = (
-  process.env.NEXT_PUBLIC_SOCKET_URL || "http://localhost:3001"
+  process.env.NEXT_PUBLIC_SOCKET_URL || "http://localhost"
 )
   .trim()
   .replace(/\/+$/, "");
+
+export const DEFAULT_API_URL = RAW_SOCKET_URL;
+
+export const REPO_URL =
+  process.env.NEXT_PUBLIC_REPO_URL?.trim() ||
+  "https://github.com/abhishek130904/RelayMesh";
 
 export const IS_LOCAL_BACKEND =
   /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(RAW_SOCKET_URL);
 
 export const SERVER_PRESETS: ServerPreset[] = IS_LOCAL_BACKEND
   ? [
-      { label: "Local Node 1", portLabel: ":3001", url: "http://localhost:3001" },
-      { label: "Docker Node 2", portLabel: ":4000", url: "http://localhost:4000" },
-      { label: "Docker Node 3", portLabel: ":5000", url: "http://localhost:5000" },
       { label: "Caddy LB", portLabel: ":80", url: "http://localhost" },
+      { label: "Node 1", portLabel: ":3001", url: "http://localhost:3001" },
+      { label: "Node 2", portLabel: ":4000", url: "http://localhost:4000" },
+      { label: "Node 3", portLabel: ":5000", url: "http://localhost:5000" },
     ]
   : [{ label: "Cloud API", portLabel: "wss", url: RAW_SOCKET_URL }];
 

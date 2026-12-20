@@ -1,16 +1,5 @@
 import type { ConnectionStatus } from "@/types/chat";
 
-export function normalizeServerUrl(raw: string): string {
-  const trimmed = raw.trim().replace(/\/+$/, "");
-  if (!trimmed) {
-    return "http://localhost:3001";
-  }
-  if (/^https?:\/\//i.test(trimmed)) {
-    return trimmed;
-  }
-  return `http://${trimmed}`;
-}
-
 export function formatMessageTime(isoDate: string): string {
   const parsed = new Date(isoDate);
   if (Number.isNaN(parsed.getTime())) {
@@ -19,7 +8,30 @@ export function formatMessageTime(isoDate: string): string {
   return new Intl.DateTimeFormat(undefined, {
     hour: "2-digit",
     minute: "2-digit",
-    second: "2-digit",
+  }).format(parsed);
+}
+
+export function formatDateSeparator(isoDate: string): string {
+  const parsed = new Date(isoDate);
+  if (Number.isNaN(parsed.getTime())) {
+    return "";
+  }
+  const now = new Date();
+  const todayKey = now.toDateString();
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+
+  if (parsed.toDateString() === todayKey) {
+    return "Today";
+  }
+  if (parsed.toDateString() === yesterday.toDateString()) {
+    return "Yesterday";
+  }
+  return new Intl.DateTimeFormat(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    ...(parsed.getFullYear() !== now.getFullYear() ? { year: "numeric" } : {}),
   }).format(parsed);
 }
 
@@ -34,52 +46,15 @@ export function formatFullDateTime(isoDate: string): string {
   }).format(parsed);
 }
 
-export function getPortToneClasses(port: number): string {
-  switch (port) {
-    case 3001:
-      return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
-    case 4000:
-      return "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300";
-    case 5000:
-      return "border-violet-500/30 bg-violet-500/10 text-violet-700 dark:text-violet-300";
-    default:
-      return "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300";
-  }
-}
-
-export function getStatusMeta(status: ConnectionStatus): {
-  label: string;
-  dotClass: string;
-  badgeClass: string;
-} {
+export function getStatusLabel(status: ConnectionStatus): string {
   switch (status) {
     case "connected":
-      return {
-        label: "Connected",
-        dotClass: "bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.75)]",
-        badgeClass:
-          "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
-      };
+      return "Connected";
     case "connecting":
-      return {
-        label: "Connecting",
-        dotClass: "bg-amber-500 animate-pulse",
-        badgeClass:
-          "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
-      };
+      return "Reconnecting…";
     case "error":
-      return {
-        label: "Error",
-        dotClass: "bg-rose-500",
-        badgeClass:
-          "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300",
-      };
+      return "Connection issue";
     case "disconnected":
-      return {
-        label: "Disconnected",
-        dotClass: "bg-zinc-400",
-        badgeClass:
-          "border-border bg-muted text-muted-foreground",
-      };
+      return "Offline";
   }
 }

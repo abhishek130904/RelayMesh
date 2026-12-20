@@ -1,70 +1,70 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ArrowDown,
   Check,
   CheckCheck,
   Clock,
   ExternalLink,
-  History,
+  Hash,
   Loader2,
   Lock,
-  MessageSquareText,
-  Sparkles,
-  X,
+  MessageSquare,
 } from "lucide-react";
 import { cn } from "cn";
-import { Badge } from "@/components/ui/badge";
+import { Avatar } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
+import { EmptyState } from "@/components/ui/empty-state";
+import { Modal } from "@/components/ui/modal";
+import { Skeleton } from "@/components/ui/skeleton";
 import type {
   ActiveTarget,
   ChatMessage,
-  ConnectionStatus,
   MessageAttachment,
   ReceiptStatus,
 } from "@/types/chat";
 import {
+  formatDateSeparator,
   formatFullDateTime,
   formatMessageTime,
-  getPortToneClasses,
 } from "@/components/chat/status-helpers";
 
 interface MessageListProps {
   activeTarget: ActiveTarget;
   messages: ChatMessage[];
-  status: ConnectionStatus;
   hasMore: boolean;
   isLoadingHistory: boolean;
   isLoadingOlder: boolean;
   onLoadOlder: () => void;
-  onQuickSend: (text: string) => void;
 }
 
-function ReceiptBadge({ receiptStatus }: { receiptStatus: ReceiptStatus }) {
-  switch (receiptStatus) {
+const GROUP_WINDOW_MS = 5 * 60 * 1000;
+
+function ReceiptIcon({ status }: { status: ReceiptStatus }) {
+  switch (status) {
     case "sending":
       return (
-        <span title="Sending…" className="inline-flex items-center">
-          <Clock className="size-3 text-muted-foreground" />
+        <span title="Sending" className="inline-flex text-muted-foreground">
+          <Clock className="size-3" strokeWidth={1.5} />
         </span>
       );
     case "sent":
       return (
-        <span title="Saved & sent" className="inline-flex items-center">
-          <Check className="size-3 text-muted-foreground" />
+        <span title="Sent" className="inline-flex text-muted-foreground">
+          <Check className="size-3" strokeWidth={1.75} />
         </span>
       );
     case "delivered":
       return (
-        <span title="Delivered" className="inline-flex items-center">
-          <CheckCheck className="size-3 text-muted-foreground" />
+        <span title="Delivered" className="inline-flex text-muted-foreground">
+          <CheckCheck className="size-3" strokeWidth={1.75} />
         </span>
       );
     case "read":
       return (
-        <span title="Read" className="inline-flex items-center">
-          <CheckCheck className="size-3 text-emerald-500" />
+        <span title="Read" className="inline-flex text-primary">
+          <CheckCheck className="size-3" strokeWidth={1.75} />
         </span>
       );
   }
@@ -73,47 +73,76 @@ function ReceiptBadge({ receiptStatus }: { receiptStatus: ReceiptStatus }) {
 export function MessageList({
   activeTarget,
   messages,
-  status,
   hasMore,
   isLoadingHistory,
   isLoadingOlder,
   onLoadOlder,
-  onQuickSend,
 }: MessageListProps) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const topSentinelRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
-  const prevLengthRef = useRef(0);
+  const prevScrollHeightRef = useRef<number | null>(null);
+  const prevCountRef = useRef(0);
+
   const [showJumpButton, setShowJumpButton] = useState(false);
   const [lightboxImage, setLightboxImage] = useState<MessageAttachment | null>(
     null
   );
 
-  function handleScroll() {
-    const el = containerRef.current;
-    if (!el) {
-      return;
+  // Preserve viewport position when older messages are prepended above.
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (prevScrollHeightRef.current !== null && messages.length > prevCountRef.current) {
+      const diff = el.scrollHeight - prevScrollHeightRef.current;
+      el.scrollTop += diff;
+      prevScrollHeightRef.current = null;
     }
-    const distanceFromBottom =
-      el.scrollHeight - el.scrollTop - el.clientHeight;
-    const nearBottom = distanceFromBottom < 80;
-    isNearBottomRef.current = nearBottom;
-    setShowJumpButton(!nearBottom && messages.length > 0);
-  }
+    prevCountRef.current = messages.length;
+  }, [messages.length]);
 
   useEffect(() => {
-    const grew = messages.length > prevLengthRef.current;
-    prevLengthRef.current = messages.length;
-    if (grew && !isLoadingOlder && isNearBottomRef.current) {
-      bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (!isLoadingOlder && isNearBottomRef.current) {
+      bottomRef.current?.scrollIntoView({ behavior: "auto" });
     }
   }, [messages.length, isLoadingOlder]);
 
   useEffect(() => {
     isNearBottomRef.current = true;
-    prevLengthRef.current = messages.length;
+    prevScrollHeightRef.current = null;
     bottomRef.current?.scrollIntoView({ behavior: "auto" });
-  }, [activeTarget, messages.length]);
+  }, [activeTarget]);
+
+  // Infinite scroll upward via cursor pagination.
+  useEffect(() => {
+    const root = scrollRef.current;
+    const sentinel = topSentinelRef.current;
+    if (!root || !sentinel || !hasMore || isLoadingHistory || isLoadingOlder) {
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          prevScrollHeightRef.current = root.scrollHeight;
+          onLoadOlder();
+        }
+      },
+      { root, rootMargin: "120px 0px 0px 0px" }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [hasMore, isLoadingHistory, isLoadingOlder, onLoadOlder]);
+
+  function handleScroll() {
+    const el = scrollRef.current;
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = dist < 80;
+    isNearBottomRef.current = nearBottom;
+    setShowJumpButton(!nearBottom && messages.length > 0);
+  }
 
   function scrollToLatest() {
     isNearBottomRef.current = true;
@@ -121,177 +150,173 @@ export function MessageList({
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }
 
-  const starterPrompts =
-    activeTarget.type === "dm"
-      ? [
-          `Hey ${activeTarget.username}!`,
-          "Testing 1-to-1 DM with Postgres persistence",
-        ]
-      : [
-          `Hello #${activeTarget.roomId}!`,
-          "Testing ULID + Redis hot cache",
-        ];
-
   return (
-    <div className="relative flex-1 min-h-0">
+    <div className="relative min-h-0 flex-1 bg-background">
       <div
-        ref={containerRef}
+        ref={scrollRef}
         onScroll={handleScroll}
+        role="log"
+        aria-live="polite"
+        aria-relevant="additions"
+        aria-label={
+          activeTarget.type === "dm"
+            ? `Messages with ${activeTarget.displayName || activeTarget.username}`
+            : `Messages in #${activeTarget.roomId}`
+        }
         className="h-full overflow-y-auto px-4 py-4 sm:px-6"
       >
-        {hasMore && (
-          <div className="mb-4 flex justify-center">
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              disabled={isLoadingOlder}
-              onClick={onLoadOlder}
-              className="rounded-full text-xs"
-            >
-              {isLoadingOlder ? (
-                <Loader2 className="size-3 animate-spin" />
-              ) : (
-                <History className="size-3" />
-              )}
-              {isLoadingOlder ? "Loading older…" : "Load older messages"}
-            </Button>
+        <div ref={topSentinelRef} className="h-px w-full" />
+
+        {isLoadingOlder && (
+          <div className="mb-3 flex items-center justify-center gap-2 text-xs text-muted-foreground">
+            <Loader2 className="size-3.5 animate-spin" />
+            <span>Loading earlier messages…</span>
           </div>
         )}
 
         {isLoadingHistory && messages.length === 0 ? (
-          <div className="flex h-full min-h-[260px] flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
-            <Loader2 className="size-5 animate-spin" />
-            <span>Loading conversation history…</span>
+          <div className="space-y-4 py-2" aria-label="Loading messages">
+            {Array.from({ length: 5 }).map((_, idx) => (
+              <div key={idx} className="flex items-start gap-3">
+                <Skeleton className="size-8 shrink-0 rounded-full" />
+                <div className="flex-1 space-y-2">
+                  <Skeleton className="h-3 w-28" />
+                  <Skeleton className="h-4 w-3/5" />
+                </div>
+              </div>
+            ))}
           </div>
         ) : messages.length === 0 ? (
-          <div className="flex h-full min-h-[260px] flex-col items-center justify-center text-center">
-            <div className="mb-4 flex size-12 items-center justify-center rounded-2xl border border-border/80 bg-muted/60 text-primary shadow-xs">
-              {activeTarget.type === "dm" ? (
-                <Lock className="size-6" />
+          <EmptyState
+            className="h-full min-h-[260px]"
+            icon={
+              activeTarget.type === "dm" ? (
+                <Lock className="size-4" strokeWidth={1.5} />
               ) : (
-                <MessageSquareText className="size-6" />
-              )}
-            </div>
-            <h3 className="text-base font-semibold tracking-tight">
-              {activeTarget.type === "dm"
-                ? `Private conversation with ${activeTarget.username}`
-                : `Welcome to #${activeTarget.roomId}`}
-            </h3>
-            <p className="mt-1.5 max-w-md text-sm text-muted-foreground">
-              {activeTarget.type === "dm"
-                ? `Messages are saved to Postgres with ULIDs, cached in Redis, and images upload directly via presigned URLs.`
-                : `Messages in #${activeTarget.roomId} are persisted to Postgres, cached in Redis, and images upload straight to object storage.`}
-            </p>
-            <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
-              {starterPrompts.map((prompt) => (
-                <button
-                  key={prompt}
-                  type="button"
-                  disabled={status !== "connected"}
-                  onClick={() => onQuickSend(prompt)}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-border/80 bg-background/80 px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:border-primary/40 hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  <Sparkles className="size-3 text-primary/70" />
-                  {prompt}
-                </button>
-              ))}
-            </div>
-          </div>
+                <Hash className="size-4" strokeWidth={1.5} />
+              )
+            }
+            title={
+              activeTarget.type === "dm"
+                ? `Start a conversation with ${activeTarget.displayName || activeTarget.username}`
+                : `Welcome to #${activeTarget.roomId}`
+            }
+            description="No messages yet. Say hello."
+          />
         ) : (
-          <ol className="flex flex-col gap-3" aria-label="Chat messages">
-            {messages.map((item) => (
-              <li
-                key={item.id}
-                className={cn(
-                  "flex flex-col gap-1",
-                  item.isSelf ? "items-end" : "items-start"
-                )}
-              >
-                <div
-                  className={cn(
-                    "max-w-[85%] rounded-2xl px-3.5 py-2.5 shadow-xs sm:max-w-[75%]",
-                    item.isSelf
-                      ? "rounded-br-sm bg-primary text-primary-foreground"
-                      : "rounded-bl-sm border border-border/80 bg-background/90 text-foreground"
-                  )}
-                >
-                  {item.attachment && (
-                    <button
-                      type="button"
-                      onClick={() => setLightboxImage(item.attachment ?? null)}
-                      className="block overflow-hidden rounded-xl border border-black/10 dark:border-white/10"
+          <div className="space-y-0.5">
+            {messages.map((item, idx) => {
+              const prev = messages[idx - 1];
+              const dateLabel = formatDateSeparator(item.createdAt);
+              const prevDateLabel = prev
+                ? formatDateSeparator(prev.createdAt)
+                : null;
+              const showDateDivider = dateLabel !== prevDateLabel;
+
+              const prevTime = prev ? new Date(prev.createdAt).getTime() : 0;
+              const curTime = new Date(item.createdAt).getTime();
+              const isGrouped =
+                !showDateDivider &&
+                Boolean(prev) &&
+                prev!.senderId === item.senderId &&
+                curTime - prevTime < GROUP_WINDOW_MS;
+
+              return (
+                <div key={item.id}>
+                  {showDateDivider && (
+                    <div
+                      role="separator"
+                      className="my-4 flex items-center gap-3"
                     >
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img
-                        src={item.attachment.url}
-                        alt={item.attachment.filename}
-                        loading="lazy"
-                        className="max-h-72 w-auto max-w-full cursor-zoom-in object-cover transition-transform hover:scale-[1.01]"
-                      />
-                    </button>
+                      <div className="h-px flex-1 bg-border" />
+                      <span className="text-xs font-medium text-muted-foreground">
+                        {dateLabel}
+                      </span>
+                      <div className="h-px flex-1 bg-border" />
+                    </div>
                   )}
 
-                  {item.message && (
-                    <p
-                      className={cn(
-                        "text-sm leading-relaxed whitespace-pre-wrap break-words",
-                        item.attachment && "mt-2"
-                      )}
-                    >
-                      {item.message}
-                    </p>
-                  )}
-                </div>
-
-                <div
-                  className={cn(
-                    "flex flex-wrap items-center gap-1.5 px-1 text-[11px] text-muted-foreground",
-                    item.isSelf ? "justify-end" : "justify-start"
-                  )}
-                >
-                  {item.scope === "dm" && (
-                    <Lock className="size-3 text-emerald-500" />
-                  )}
-                  <span className="font-medium text-foreground/80">
-                    {item.isSelf
-                      ? `${item.senderName} (You)`
-                      : item.senderName}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  {item.port > 0 ? (
-                    <Badge
-                      variant="outline"
-                      className={cn(
-                        "h-4 px-1.5 font-mono text-[10px]",
-                        getPortToneClasses(item.port)
-                      )}
-                    >
-                      :{item.port}
-                    </Badge>
-                  ) : (
-                    <Badge
-                      variant="outline"
-                      className="h-4 px-1.5 font-mono text-[10px] text-muted-foreground"
-                    >
-                      saved
-                    </Badge>
-                  )}
-                  <span
-                    title={formatFullDateTime(item.createdAt)}
-                    className="font-mono"
+                  <div
+                    className={cn(
+                      "group flex items-start gap-3 rounded-md px-2 py-0.5 transition-colors hover:bg-muted/60",
+                      isGrouped ? "pt-0.5" : "mt-3 pt-1"
+                    )}
                   >
-                    {formatMessageTime(item.createdAt)}
-                  </span>
-                  {item.isSelf && (
-                    <ReceiptBadge receiptStatus={item.receiptStatus} />
-                  )}
+                    <div className="w-8 shrink-0">
+                      {isGrouped ? (
+                        <span
+                          title={formatFullDateTime(item.createdAt)}
+                          className="mt-1 hidden text-right font-mono text-[10px] text-muted-foreground group-hover:block"
+                        >
+                          {formatMessageTime(item.createdAt)}
+                        </span>
+                      ) : (
+                        <Avatar
+                          name={item.senderName}
+                          seed={item.senderId}
+                          size="md"
+                          className="mt-0.5"
+                        />
+                      )}
+                    </div>
+
+                    <div className="min-w-0 flex-1">
+                      {!isGrouped && (
+                        <div className="flex items-baseline gap-2">
+                          <span className="text-[13px] font-semibold text-foreground">
+                            {item.senderName}
+                          </span>
+                          <time
+                            dateTime={item.createdAt}
+                            title={formatFullDateTime(item.createdAt)}
+                            className="font-mono text-[11px] text-muted-foreground"
+                          >
+                            {formatMessageTime(item.createdAt)}
+                          </time>
+                        </div>
+                      )}
+
+                      {item.attachment && (
+                        <button
+                          type="button"
+                          onClick={() => setLightboxImage(item.attachment ?? null)}
+                          className="mt-1 block overflow-hidden rounded-lg border border-border bg-muted"
+                        >
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img
+                            src={item.attachment.url}
+                            alt={item.attachment.filename}
+                            loading="lazy"
+                            className="max-h-72 w-auto max-w-full cursor-zoom-in object-cover"
+                          />
+                        </button>
+                      )}
+
+                      <div className="flex items-end gap-2">
+                        {item.message && (
+                          <p
+                            className={cn(
+                              "min-w-0 text-sm leading-relaxed whitespace-pre-wrap break-words text-foreground",
+                              item.attachment && "mt-1.5"
+                            )}
+                          >
+                            {item.message}
+                          </p>
+                        )}
+                        {item.isSelf && (
+                          <span className="mb-0.5 shrink-0">
+                            <ReceiptIcon status={item.receiptStatus} />
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
                 </div>
-              </li>
-            ))}
-            <div ref={bottomRef} />
-          </ol>
+              );
+            })}
+          </div>
         )}
+        <div ref={bottomRef} />
       </div>
 
       {showJumpButton && (
@@ -299,61 +324,48 @@ export function MessageList({
           <Button
             type="button"
             size="sm"
-            variant="secondary"
+            variant="outline"
             onClick={scrollToLatest}
-            className="pointer-events-auto rounded-full border border-border shadow-md"
+            className="pointer-events-auto shadow-sm"
           >
-            <ArrowDown className="size-3.5" />
+            <ArrowDown className="size-3.5" strokeWidth={1.5} />
             Jump to latest
           </Button>
         </div>
       )}
 
-      {lightboxImage && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          onClick={() => setLightboxImage(null)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="relative flex max-h-[90vh] max-w-4xl flex-col gap-3 rounded-2xl border border-border bg-card p-3 shadow-2xl"
-          >
-            <div className="flex items-center justify-between gap-4 px-1">
-              <span className="truncate font-mono text-xs text-muted-foreground">
-                {lightboxImage.filename}
-              </span>
-              <div className="flex items-center gap-1.5">
-                <a
-                  href={lightboxImage.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-border px-2 text-xs hover:bg-muted"
-                >
-                  <ExternalLink className="size-3" />
-                  Open
-                </a>
-                <Button
-                  type="button"
-                  size="icon-xs"
-                  variant="ghost"
-                  onClick={() => setLightboxImage(null)}
-                  aria-label="Close image preview"
-                >
-                  <X className="size-4" />
-                </Button>
-              </div>
-            </div>
+      <Modal
+        open={Boolean(lightboxImage)}
+        onClose={() => setLightboxImage(null)}
+        title={lightboxImage?.filename || "Image preview"}
+        maxWidthClassName="max-w-4xl"
+      >
+        {lightboxImage && (
+          <div className="space-y-3">
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img
               src={lightboxImage.url}
               alt={lightboxImage.filename}
-              className="max-h-[78vh] w-auto rounded-xl object-contain"
+              className="mx-auto max-h-[72vh] w-auto rounded-md border border-border object-contain"
             />
+            <div className="flex items-center justify-between text-xs text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5">
+                <MessageSquare className="size-3.5" strokeWidth={1.5} />
+                {(lightboxImage.sizeBytes / 1024).toFixed(1)} KB
+              </span>
+              <a
+                href={lightboxImage.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 font-medium text-primary hover:underline"
+              >
+                <ExternalLink className="size-3.5" strokeWidth={1.5} />
+                Open original
+              </a>
+            </div>
           </div>
-        </div>
-      )}
+        )}
+      </Modal>
     </div>
   );
 }
