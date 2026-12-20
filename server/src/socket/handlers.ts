@@ -25,6 +25,10 @@ import {
   type PublishedTypingEvent,
 } from "./pubsub.js";
 
+interface SocketLogger {
+  error: (obj: Record<string, unknown>, msg: string) => void;
+}
+
 interface SocketDeps {
   io: Server;
   publisher: Redis;
@@ -35,6 +39,7 @@ interface SocketDeps {
   s3: S3Config | null;
   port: number;
   jwtSecret: string;
+  logger: SocketLogger;
 }
 
 interface SendAck {
@@ -57,7 +62,7 @@ function sanitizeMessageText(raw: unknown): string {
   return trimmed;
 }
 
-function sanitizeAttachment(
+export function sanitizeAttachment(
   raw: unknown,
   userId: string,
   s3: S3Config | null
@@ -147,6 +152,7 @@ export function registerSocketHandlers(deps: SocketDeps): void {
     s3,
     port,
     jwtSecret,
+    logger,
   } = deps;
 
   io.use((socket, next) => {
@@ -300,7 +306,10 @@ export function registerSocketHandlers(deps: SocketDeps): void {
 
           ack?.({ ok: true, id: saved.id, createdAt: saved.createdAt });
         } catch (err) {
-          console.error("Failed to save room message:", err);
+          logger.error(
+            { err: err instanceof Error ? err.message : "unknown", roomId },
+            "Failed to save room message"
+          );
           ack?.({ ok: false, error: "Failed to persist message." });
         }
       }
@@ -384,7 +393,10 @@ export function registerSocketHandlers(deps: SocketDeps): void {
 
           ack?.({ ok: true, id: saved.id, createdAt: saved.createdAt });
         } catch (err) {
-          console.error("Failed to save DM message:", err);
+          logger.error(
+            { err: err instanceof Error ? err.message : "unknown" },
+            "Failed to save DM message"
+          );
           ack?.({ ok: false, error: "Failed to persist DM." });
         }
       }
@@ -463,7 +475,10 @@ export function registerSocketHandlers(deps: SocketDeps): void {
             );
           }
         } catch (err) {
-          console.error("Failed to record message receipts:", err);
+          logger.error(
+            { err: err instanceof Error ? err.message : "unknown" },
+            "Failed to record message receipts"
+          );
         }
       }
     );
@@ -473,7 +488,10 @@ export function registerSocketHandlers(deps: SocketDeps): void {
         const snapshot = await presence.removeSocket(socketKey);
         await publishPresence(publisher, snapshot);
       } catch (err) {
-        console.error("Failed to remove socket presence:", err);
+        logger.error(
+          { err: err instanceof Error ? err.message : "unknown" },
+          "Failed to remove socket presence"
+        );
       }
     });
 
@@ -484,7 +502,10 @@ export function registerSocketHandlers(deps: SocketDeps): void {
       const snapshot = await presence.addSocket(socketKey, user);
       await publishPresence(publisher, snapshot);
     } catch (err) {
-      console.error("Failed to initialize socket state:", err);
+      logger.error(
+        { err: err instanceof Error ? err.message : "unknown" },
+        "Failed to initialize socket state"
+      );
     }
   });
 }

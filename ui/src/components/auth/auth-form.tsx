@@ -332,7 +332,7 @@ export function AuthForm({ mode }: AuthFormProps) {
           {isRegister ? "Already have an account? " : "New to RelayChat? "}
           <Link
             href={isRegister ? "/login" : "/register"}
-            className="font-medium text-primary hover:underline"
+            className="font-medium text-primary-text hover:underline"
           >
             {isRegister ? "Sign in" : "Create account"}
           </Link>

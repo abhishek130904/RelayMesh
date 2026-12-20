@@ -30,10 +30,17 @@ redis.call('PEXPIRE', key, window)
 return {1, limit - count - 1, 0}
 `;
 
+export interface LoggerLike {
+  error: (obj: Record<string, unknown>, msg: string) => void;
+}
+
 export class RateLimitService {
   private seq = 0;
 
-  constructor(private readonly redis: Redis) {}
+  constructor(
+    private readonly redis: Redis,
+    private readonly logger?: LoggerLike
+  ) {}
 
   async consume(
     key: string,
@@ -61,7 +68,10 @@ export class RateLimitService {
         retryAfterMs: Number(res[2] ?? 0),
       };
     } catch (err) {
-      console.error("Rate limiter Redis error:", err);
+      this.logger?.error(
+        { err: err instanceof Error ? err.message : "unknown" },
+        "Rate limiter Redis error"
+      );
       return { allowed: true, remaining: limit, retryAfterMs: 0 };
     }
   }

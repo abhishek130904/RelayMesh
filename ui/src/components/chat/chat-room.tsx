@@ -446,9 +446,17 @@ export function ChatRoom({
       }
     };
 
-    const handleDisconnect = () => {
+    const handleDisconnect = (reason: Socket.DisconnectReason) => {
       setStatus("connecting");
       setTransport("—");
+      // Graceful node shutdown sends an explicit disconnect packet, so Socket.IO won't auto-retry without connect().
+      if (reason === "io server disconnect") {
+        setTimeout(() => {
+          if (socketRef.current === socket) {
+            socket.connect();
+          }
+        }, 400);
+      }
     };
 
     const handleConnectError = async (err: Error) => {

@@ -17,7 +17,7 @@ const buttonVariants = cva(
           "bg-destructive text-white hover:bg-destructive/90 focus-visible:ring-destructive",
         "destructive-outline":
           "border-border bg-background text-destructive-soft-foreground hover:bg-destructive-soft",
-        link: "text-primary underline-offset-4 hover:underline",
+        link: "text-primary-text underline-offset-4 hover:underline",
       },
       size: {
         default: "h-9 gap-2 px-3.5 text-sm",

@@ -108,7 +108,7 @@ export async function buildServer(config: AppConfig): Promise<ServerContext> {
   const presence = new PresenceService(redis.publisher, config.port);
   const rooms = new RoomService(redis.publisher, db);
   const messages = new MessageService(db, redis.publisher);
-  const rateLimit = new RateLimitService(redis.publisher);
+  const rateLimit = new RateLimitService(redis.publisher, app.log);
 
   await app.register(fastifyCookie);
   await app.register(fastifyCors, {
@@ -160,8 +160,9 @@ export async function buildServer(config: AppConfig): Promise<ServerContext> {
     s3: config.s3,
     port: config.port,
     jwtSecret: config.jwtSecret,
+    logger: app.log,
   });
-  registerPubSubRelay(redis.subscriber, app.io, config.port);
+  registerPubSubRelay(redis.subscriber, app.io, config.port, app.log);
 
   return { app, redis, db, presence, users, tokens };
 }

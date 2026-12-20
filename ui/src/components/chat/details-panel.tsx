@@ -106,7 +106,7 @@ export function DetailsPanel({
                                 username: member.username,
                               })
                             }
-                            className="text-xs font-medium text-primary hover:underline"
+                            className="text-xs font-medium text-primary-text hover:underline"
                           >
                             Message
                           </button>

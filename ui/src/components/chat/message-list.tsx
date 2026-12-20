@@ -63,7 +63,7 @@ function ReceiptIcon({ status }: { status: ReceiptStatus }) {
       );
     case "read":
       return (
-        <span title="Read" className="inline-flex text-primary">
+        <span title="Read" className="inline-flex text-primary-text">
           <CheckCheck className="size-3" strokeWidth={1.75} />
         </span>
       );
@@ -357,7 +357,7 @@ export function MessageList({
                 href={lightboxImage.url}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 font-medium text-primary hover:underline"
+                className="inline-flex items-center gap-1 font-medium text-primary-text hover:underline"
               >
                 <ExternalLink className="size-3.5" strokeWidth={1.5} />
                 Open original

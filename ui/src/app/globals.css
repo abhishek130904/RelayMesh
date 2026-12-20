@@ -21,6 +21,7 @@
   --color-popover-foreground: var(--popover-foreground);
   --color-primary: var(--primary);
   --color-primary-hover: var(--primary-hover);
+  --color-primary-text: var(--primary-text);
   --color-primary-foreground: var(--primary-foreground);
   --color-accent-soft: var(--accent-soft);
   --color-accent-soft-foreground: var(--accent-soft-foreground);
@@ -62,6 +63,7 @@
   --popover-foreground: #18181b;
   --primary: #2f5d8a;
   --primary-hover: #254b70;
+  --primary-text: #2f5d8a;
   --primary-foreground: #ffffff;
   --accent-soft: #edf2f7;
   --accent-soft-foreground: #1e3f5e;
@@ -100,6 +102,7 @@
   --popover-foreground: #ededef;
   --primary: #3b6e9c;
   --primary-hover: #467eb0;
+  --primary-text: #7fb2e5;
   --primary-foreground: #ffffff;
   --accent-soft: #1a2634;
   --accent-soft-foreground: #c7dcf0;

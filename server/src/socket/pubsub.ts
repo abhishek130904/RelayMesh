@@ -58,11 +58,17 @@ export async function publishRooms(
   await publisher.publish(CHANNELS.ROOMS_UPDATED, JSON.stringify({ rooms }));
 }
 
+interface PubSubLogger {
+  info: (obj: Record<string, unknown>, msg: string) => void;
+  error: (obj: Record<string, unknown>, msg: string) => void;
+}
+
 /** Subscribes to Redis Pub/Sub channels and relays events to local Socket.IO rooms. */
 export function registerPubSubRelay(
   subscriber: Redis,
   io: Server,
-  port: number
+  port: number,
+  logger: PubSubLogger
 ): void {
   const channels = [
     CHANNELS.PRESENCE_UPDATED,
@@ -78,10 +84,10 @@ export function registerPubSubRelay(
       channel,
       (err: Error | null | undefined, count: unknown) => {
         if (err) {
-          console.error(`Error subscribing to ${channel}`, err);
+          logger.error({ channel, err: err.message }, "Redis subscribe failed");
           return;
         }
-        console.log(`${count} channels subscribed (latest: ${channel})`);
+        logger.info({ channel, count }, "Redis channel subscribed");
       }
     );
   }
@@ -139,7 +145,10 @@ export function registerPubSubRelay(
         return;
       }
     } catch (err) {
-      console.error(`Invalid payload on ${channel}:`, err);
+      logger.error(
+        { channel, err: err instanceof Error ? err.message : "unknown" },
+        "Invalid payload on Redis channel"
+      );
     }
   });
 }
