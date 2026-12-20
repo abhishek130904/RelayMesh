@@ -7,6 +7,14 @@ const CACHE_TTL_SECONDS = 3600;
 
 export type ReceiptStatus = "sent" | "delivered" | "read";
 
+export interface MessageAttachment {
+  key: string;
+  url: string;
+  contentType: string;
+  filename: string;
+  sizeBytes: number;
+}
+
 export interface StoredMessage {
   id: string;
   conversationKey: string;
@@ -16,6 +24,7 @@ export interface StoredMessage {
   senderUsername: string;
   recipientId: string | null;
   message: string;
+  attachment: MessageAttachment | null;
   createdAt: string;
   receiptStatus: ReceiptStatus;
 }
@@ -46,6 +55,7 @@ interface MessageRow {
   sender_username: string;
   recipient_id: string | null;
   body: string;
+  attachment: MessageAttachment | null;
   created_at: Date;
 }
 
@@ -71,6 +81,7 @@ function rowToStoredMessage(
     senderUsername: row.sender_username,
     recipientId: row.recipient_id,
     message: row.body,
+    attachment: row.attachment ?? null,
     createdAt: row.created_at.toISOString(),
     receiptStatus,
   };
@@ -90,6 +101,7 @@ export class MessageService {
     senderUsername: string;
     recipientId?: string;
     message: string;
+    attachment?: MessageAttachment;
     clientMsgId?: string;
   }): Promise<{ saved: StoredMessage; duplicate: boolean }> {
     const conversationKey =
@@ -101,10 +113,10 @@ export class MessageService {
 
     const insertRes = await this.pool.query<MessageRow>(
       `INSERT INTO messages (
-        id, conversation_key, scope, room_id, sender_id, sender_username, recipient_id, body, client_msg_id
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        id, conversation_key, scope, room_id, sender_id, sender_username, recipient_id, body, attachment, client_msg_id
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
       ON CONFLICT (sender_id, client_msg_id) WHERE client_msg_id IS NOT NULL DO NOTHING
-      RETURNING id, conversation_key, scope, room_id, sender_id, sender_username, recipient_id, body, created_at`,
+      RETURNING id, conversation_key, scope, room_id, sender_id, sender_username, recipient_id, body, attachment, created_at`,
       [
         id,
         conversationKey,
@@ -114,6 +126,7 @@ export class MessageService {
         input.senderUsername,
         input.recipientId ?? null,
         input.message,
+        input.attachment ? JSON.stringify(input.attachment) : null,
         input.clientMsgId ?? null,
       ]
     );
@@ -122,7 +135,6 @@ export class MessageService {
       const saved = rowToStoredMessage(insertRes.rows[0], "sent");
       const key = cacheKeyFor(conversationKey);
 
-      // LPUSHX updates the cache only if already warm, preventing partial-history cache bugs
       await this.redis
         .pipeline()
         .lpushx(key, JSON.stringify(saved))
@@ -133,9 +145,8 @@ export class MessageService {
       return { saved, duplicate: false };
     }
 
-    // Duplicate retry via idempotency key: return the existing message without re-broadcasting
     const existingRes = await this.pool.query<MessageRow>(
-      `SELECT id, conversation_key, scope, room_id, sender_id, sender_username, recipient_id, body, created_at
+      `SELECT id, conversation_key, scope, room_id, sender_id, sender_username, recipient_id, body, attachment, created_at
        FROM messages
        WHERE sender_id = $1 AND client_msg_id = $2
        LIMIT 1`,
@@ -160,7 +171,6 @@ export class MessageService {
   ): Promise<HistoryPage> {
     const safeLimit = Math.min(Math.max(limit, 1), 50);
 
-    // First page: try Redis hot cache (cache-aside)
     if (!cursor) {
       const key = cacheKeyFor(conversationKey);
       const cachedRaw = await this.redis.lrange(key, 0, safeLimit);
@@ -170,7 +180,7 @@ export class MessageService {
         const pageSlice = cachedRaw.slice(0, safeLimit);
         const parsed = pageSlice
           .map((item) => JSON.parse(item) as StoredMessage)
-          .reverse(); // Redis stores newest-first; UI displays oldest-to-newest
+          .reverse();
 
         const enriched = await this.enrichReceipts(parsed);
         return {
@@ -181,9 +191,8 @@ export class MessageService {
         };
       }
 
-      // Cache miss: warm cache with up to CACHE_MAX_ITEMS newest messages from Postgres
       const warmRes = await this.pool.query<MessageRow>(
-        `SELECT id, conversation_key, scope, room_id, sender_id, sender_username, recipient_id, body, created_at
+        `SELECT id, conversation_key, scope, room_id, sender_id, sender_username, recipient_id, body, attachment, created_at
          FROM messages
          WHERE conversation_key = $1
          ORDER BY id DESC
@@ -217,9 +226,8 @@ export class MessageService {
       };
     }
 
-    // Older pages (cursor provided): query Postgres keyset index directly
     const dbRes = await this.pool.query<MessageRow>(
-      `SELECT id, conversation_key, scope, room_id, sender_id, sender_username, recipient_id, body, created_at
+      `SELECT id, conversation_key, scope, room_id, sender_id, sender_username, recipient_id, body, attachment, created_at
        FROM messages
        WHERE conversation_key = $1 AND id < $2
        ORDER BY id DESC
@@ -251,7 +259,6 @@ export class MessageService {
       return [];
     }
 
-    // Only update receipts for messages sent by OTHER users (never downgrade 'read' -> 'delivered')
     const updatedRes = await this.pool.query<{
       message_id: string;
       conversation_key: string;

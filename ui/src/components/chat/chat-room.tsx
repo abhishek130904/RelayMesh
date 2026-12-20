@@ -47,7 +47,9 @@ import {
   type ConnectionStatus,
   type HealthcheckState,
   type HistoryResponse,
+  type MessageAttachment,
   type PresenceSnapshot,
+  type PresignUploadResponse,
   type RateLimitEvent,
   type ReceiptStatus,
   type ReceiptUpdateEvent,
@@ -93,6 +95,7 @@ function historyToChatMessage(
     conversationKey,
     scope: msg.scope,
     message: msg.message,
+    attachment: msg.attachment ?? null,
     senderId: msg.senderId,
     senderName: msg.senderUsername,
     createdAt: msg.createdAt,
@@ -544,7 +547,11 @@ export function ChatRoom() {
     };
 
     socket.on(ROOM_MESSAGE_CHANNEL, (payload?: ServerRoomMessage) => {
-      if (!payload || typeof payload.message !== "string" || !payload.roomId) {
+      if (
+        !payload ||
+        !payload.roomId ||
+        (typeof payload.message !== "string" && !payload.attachment)
+      ) {
         return;
       }
 
@@ -555,7 +562,8 @@ export function ChatRoom() {
         id: payload.id,
         conversationKey,
         scope: "room",
-        message: payload.message,
+        message: payload.message ?? "",
+        attachment: payload.attachment ?? null,
         senderId: payload.userId,
         senderName: payload.username || "Unknown",
         createdAt: payload.createdAt || new Date().toISOString(),
@@ -581,7 +589,10 @@ export function ChatRoom() {
     });
 
     socket.on(DM_MESSAGE_CHANNEL, (payload?: ServerDmMessage) => {
-      if (!payload || typeof payload.message !== "string") {
+      if (
+        !payload ||
+        (typeof payload.message !== "string" && !payload.attachment)
+      ) {
         return;
       }
 
@@ -601,7 +612,8 @@ export function ChatRoom() {
         id: payload.id,
         conversationKey,
         scope: "dm",
-        message: payload.message,
+        message: payload.message ?? "",
+        attachment: payload.attachment ?? null,
         senderId: payload.fromUserId,
         senderName: payload.fromUsername || "Unknown",
         createdAt: payload.createdAt || new Date().toISOString(),
@@ -887,10 +899,65 @@ export function ChatRoom() {
   }, [endpoint]);
 
   const handleSendMessage = useCallback(
-    (text: string): boolean => {
+    async (text: string, file?: File | null): Promise<boolean> => {
       const socket = socketRef.current;
       if (!socket || !socket.connected || !session) {
         return false;
+      }
+
+      let attachment: MessageAttachment | null = null;
+      if (file) {
+        try {
+          const presignRes = await fetch(`${endpoint}/uploads/presign`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${session.token}`,
+            },
+            body: JSON.stringify({
+              filename: file.name,
+              contentType: file.type,
+              sizeBytes: file.size,
+            }),
+          });
+
+          const presignData = (await presignRes.json()) as Partial<PresignUploadResponse> & {
+            error?: string;
+          };
+
+          if (!presignRes.ok || !presignData.uploadUrl || !presignData.publicUrl) {
+            setRateLimitWarning(
+              presignData.error || "Failed to obtain upload URL."
+            );
+            return false;
+          }
+
+          const uploadRes = await fetch(presignData.uploadUrl, {
+            method: "PUT",
+            headers: {
+              "Content-Type": file.type,
+            },
+            body: file,
+          });
+
+          if (!uploadRes.ok) {
+            setRateLimitWarning(
+              `Direct object storage upload failed (${uploadRes.status}).`
+            );
+            return false;
+          }
+
+          attachment = {
+            key: presignData.key!,
+            url: presignData.publicUrl,
+            contentType: presignData.contentType!,
+            filename: presignData.filename!,
+            sizeBytes: presignData.sizeBytes!,
+          };
+        } catch {
+          setRateLimitWarning("Image upload failed — object storage unreachable.");
+          return false;
+        }
       }
 
       const clientMsgId = crypto.randomUUID();
@@ -902,6 +969,7 @@ export function ChatRoom() {
         conversationKey: targetKey,
         scope: activeTarget.type,
         message: text,
+        attachment,
         senderId: session.user.userId,
         senderName: session.user.username,
         createdAt: new Date().toISOString(),
@@ -971,19 +1039,29 @@ export function ChatRoom() {
       if (activeTarget.type === "room") {
         socket.emit(
           ROOM_MESSAGE_CHANNEL,
-          { roomId: activeTarget.roomId, message: text, clientMsgId },
+          {
+            roomId: activeTarget.roomId,
+            message: text,
+            attachment,
+            clientMsgId,
+          },
           handleAck
         );
       } else {
         socket.emit(
           DM_MESSAGE_CHANNEL,
-          { toUserId: activeTarget.userId, message: text, clientMsgId },
+          {
+            toUserId: activeTarget.userId,
+            message: text,
+            attachment,
+            clientMsgId,
+          },
           handleAck
         );
       }
       return true;
     },
-    [activeTarget, session]
+    [activeTarget, endpoint, session]
   );
 
   const handleTypingChange = useCallback(
@@ -1293,7 +1371,9 @@ export function ChatRoom() {
             isLoadingHistory={loadingHistoryKey === activeKey}
             isLoadingOlder={loadingOlderKey === activeKey}
             onLoadOlder={handleLoadOlder}
-            onQuickSend={handleSendMessage}
+            onQuickSend={(text) => {
+              void handleSendMessage(text);
+            }}
           />
 
           <ChatComposer

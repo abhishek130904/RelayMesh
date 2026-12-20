@@ -1,7 +1,10 @@
 import type { Redis } from "ioredis";
 import type { Server } from "socket.io";
 import { CHANNELS } from "../config/env.js";
-import type { ReceiptUpdateNotification } from "../services/message.service.js";
+import type {
+  MessageAttachment,
+  ReceiptUpdateNotification,
+} from "../services/message.service.js";
 import type { PresenceSnapshot } from "../services/presence.service.js";
 
 export interface PublishedRoomMessage {
@@ -10,6 +13,7 @@ export interface PublishedRoomMessage {
   scope: "room";
   roomId: string;
   message: string;
+  attachment: MessageAttachment | null;
   userId: string;
   username: string;
   createdAt: string;
@@ -24,6 +28,7 @@ export interface PublishedDmMessage {
   fromUsername: string;
   toUserId: string;
   message: string;
+  attachment: MessageAttachment | null;
   createdAt: string;
   receiptStatus: "sent" | "delivered" | "read";
 }

@@ -6,11 +6,13 @@ import {
   Check,
   CheckCheck,
   Clock,
+  ExternalLink,
   History,
   Loader2,
   Lock,
   MessageSquareText,
   Sparkles,
+  X,
 } from "lucide-react";
 import { cn } from "cn";
 import { Badge } from "@/components/ui/badge";
@@ -19,6 +21,7 @@ import type {
   ActiveTarget,
   ChatMessage,
   ConnectionStatus,
+  MessageAttachment,
   ReceiptStatus,
 } from "@/types/chat";
 import {
@@ -82,6 +85,9 @@ export function MessageList({
   const isNearBottomRef = useRef(true);
   const prevLengthRef = useRef(0);
   const [showJumpButton, setShowJumpButton] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<MessageAttachment | null>(
+    null
+  );
 
   function handleScroll() {
     const el = containerRef.current;
@@ -174,8 +180,8 @@ export function MessageList({
             </h3>
             <p className="mt-1.5 max-w-md text-sm text-muted-foreground">
               {activeTarget.type === "dm"
-                ? `Messages are saved to Postgres with ULIDs, cached in Redis, and delivered exclusively to ${activeTarget.username} and your tabs.`
-                : `Messages in #${activeTarget.roomId} are persisted to Postgres, cached in Redis, and broadcast to room members.`}
+                ? `Messages are saved to Postgres with ULIDs, cached in Redis, and images upload directly via presigned URLs.`
+                : `Messages in #${activeTarget.roomId} are persisted to Postgres, cached in Redis, and images upload straight to object storage.`}
             </p>
             <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
               {starterPrompts.map((prompt) => (
@@ -204,15 +210,38 @@ export function MessageList({
               >
                 <div
                   className={cn(
-                    "max-w-[85%] rounded-2xl px-4 py-2.5 shadow-xs sm:max-w-[75%]",
+                    "max-w-[85%] rounded-2xl px-3.5 py-2.5 shadow-xs sm:max-w-[75%]",
                     item.isSelf
                       ? "rounded-br-sm bg-primary text-primary-foreground"
                       : "rounded-bl-sm border border-border/80 bg-background/90 text-foreground"
                   )}
                 >
-                  <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">
-                    {item.message}
-                  </p>
+                  {item.attachment && (
+                    <button
+                      type="button"
+                      onClick={() => setLightboxImage(item.attachment ?? null)}
+                      className="block overflow-hidden rounded-xl border border-black/10 dark:border-white/10"
+                    >
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={item.attachment.url}
+                        alt={item.attachment.filename}
+                        loading="lazy"
+                        className="max-h-72 w-auto max-w-full cursor-zoom-in object-cover transition-transform hover:scale-[1.01]"
+                      />
+                    </button>
+                  )}
+
+                  {item.message && (
+                    <p
+                      className={cn(
+                        "text-sm leading-relaxed whitespace-pre-wrap break-words",
+                        item.attachment && "mt-2"
+                      )}
+                    >
+                      {item.message}
+                    </p>
+                  )}
                 </div>
 
                 <div
@@ -277,6 +306,52 @@ export function MessageList({
             <ArrowDown className="size-3.5" />
             Jump to latest
           </Button>
+        </div>
+      )}
+
+      {lightboxImage && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setLightboxImage(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative flex max-h-[90vh] max-w-4xl flex-col gap-3 rounded-2xl border border-border bg-card p-3 shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-4 px-1">
+              <span className="truncate font-mono text-xs text-muted-foreground">
+                {lightboxImage.filename}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <a
+                  href={lightboxImage.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-border px-2 text-xs hover:bg-muted"
+                >
+                  <ExternalLink className="size-3" />
+                  Open
+                </a>
+                <Button
+                  type="button"
+                  size="icon-xs"
+                  variant="ghost"
+                  onClick={() => setLightboxImage(null)}
+                  aria-label="Close image preview"
+                >
+                  <X className="size-4" />
+                </Button>
+              </div>
+            </div>
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={lightboxImage.url}
+              alt={lightboxImage.filename}
+              className="max-h-[78vh] w-auto rounded-xl object-contain"
+            />
+          </div>
         </div>
       )}
     </div>

@@ -1,13 +1,19 @@
 import type { Redis } from "ioredis";
 import type { Server, Socket } from "socket.io";
 import {
+  ALLOWED_IMAGE_TYPES,
   CHANNELS,
   DEFAULT_ROOMS,
   MAX_MESSAGE_LENGTH,
+  MAX_UPLOAD_BYTES,
   RATE_LIMITS,
 } from "../config/env.js";
 import { verifyAuthToken, type AuthUser } from "../lib/auth.js";
-import type { MessageService } from "../services/message.service.js";
+import type { S3Config } from "../lib/s3-presign.js";
+import type {
+  MessageAttachment,
+  MessageService,
+} from "../services/message.service.js";
 import type { PresenceService } from "../services/presence.service.js";
 import type { RateLimitService } from "../services/rate-limit.service.js";
 import { RoomService, sanitizeRoomId } from "../services/room.service.js";
@@ -26,6 +32,7 @@ interface SocketDeps {
   rooms: RoomService;
   messages: MessageService;
   rateLimit: RateLimitService;
+  s3: S3Config | null;
   port: number;
   jwtSecret: string;
 }
@@ -39,15 +46,61 @@ interface SendAck {
   retryAfterMs?: number;
 }
 
-function sanitizeMessageText(raw: unknown): string | null {
+function sanitizeMessageText(raw: unknown): string {
   if (typeof raw !== "string") {
-    return null;
+    return "";
   }
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > MAX_MESSAGE_LENGTH) {
-    return null;
+  if (trimmed.length > MAX_MESSAGE_LENGTH) {
+    return trimmed.slice(0, MAX_MESSAGE_LENGTH);
   }
   return trimmed;
+}
+
+function sanitizeAttachment(
+  raw: unknown,
+  userId: string,
+  s3: S3Config | null
+): MessageAttachment | null {
+  if (!raw || typeof raw !== "object" || !s3) {
+    return null;
+  }
+
+  const candidate = raw as Record<string, unknown>;
+  const key = typeof candidate.key === "string" ? candidate.key.trim() : "";
+  const url = typeof candidate.url === "string" ? candidate.url.trim() : "";
+  const contentType =
+    typeof candidate.contentType === "string"
+      ? candidate.contentType.trim().toLowerCase()
+      : "";
+  const filename =
+    typeof candidate.filename === "string"
+      ? candidate.filename.trim().slice(0, 64)
+      : "image";
+  const sizeBytes = Number(candidate.sizeBytes);
+
+  const expectedPrefix = `uploads/${userId}/`;
+  const expectedUrl = `${s3.publicBaseUrl}/${key}`;
+
+  if (
+    !key.startsWith(expectedPrefix) ||
+    key.includes("..") ||
+    url !== expectedUrl ||
+    !ALLOWED_IMAGE_TYPES.has(contentType) ||
+    !Number.isFinite(sizeBytes) ||
+    sizeBytes <= 0 ||
+    sizeBytes > MAX_UPLOAD_BYTES
+  ) {
+    return null;
+  }
+
+  return {
+    key,
+    url,
+    contentType,
+    filename: filename || "image",
+    sizeBytes,
+  };
 }
 
 async function checkMessageRateLimit(
@@ -91,6 +144,7 @@ export function registerSocketHandlers(deps: SocketDeps): void {
     rooms,
     messages,
     rateLimit,
+    s3,
     port,
     jwtSecret,
   } = deps;
@@ -119,7 +173,6 @@ export function registerSocketHandlers(deps: SocketDeps): void {
     const user = (socket.data as { user: AuthUser }).user;
     const socketKey = `${port}:${socket.id}`;
 
-    // Join personal DM room + default channels synchronously before registering listeners
     void socket.join(`user:${user.userId}`);
     for (const defaultRoom of DEFAULT_ROOMS) {
       void socket.join(`room:${defaultRoom}`);
@@ -168,14 +221,16 @@ export function registerSocketHandlers(deps: SocketDeps): void {
         payload?: {
           roomId?: unknown;
           message?: unknown;
+          attachment?: unknown;
           clientMsgId?: unknown;
         },
         ack?: (res: SendAck) => void
       ) => {
         const roomId = sanitizeRoomId(payload?.roomId);
         const text = sanitizeMessageText(payload?.message);
-        if (!roomId || !text) {
-          ack?.({ ok: false, error: "Invalid room or message." });
+        const attachment = sanitizeAttachment(payload?.attachment, user.userId, s3);
+        if (!roomId || (!text && !attachment)) {
+          ack?.({ ok: false, error: "Invalid room, message, or attachment." });
           return;
         }
 
@@ -219,6 +274,7 @@ export function registerSocketHandlers(deps: SocketDeps): void {
             senderId: user.userId,
             senderUsername: user.username,
             message: text,
+            ...(attachment ? { attachment } : {}),
             ...(clientMsgId ? { clientMsgId } : {}),
           });
 
@@ -229,6 +285,7 @@ export function registerSocketHandlers(deps: SocketDeps): void {
               scope: "room",
               roomId,
               message: saved.message,
+              attachment: saved.attachment,
               userId: saved.senderId,
               username: saved.senderUsername,
               createdAt: saved.createdAt,
@@ -255,6 +312,7 @@ export function registerSocketHandlers(deps: SocketDeps): void {
         payload?: {
           toUserId?: unknown;
           message?: unknown;
+          attachment?: unknown;
           clientMsgId?: unknown;
         },
         ack?: (res: SendAck) => void
@@ -264,8 +322,9 @@ export function registerSocketHandlers(deps: SocketDeps): void {
           return;
         }
         const text = sanitizeMessageText(payload.message);
-        if (!text) {
-          ack?.({ ok: false, error: "Invalid message." });
+        const attachment = sanitizeAttachment(payload.attachment, user.userId, s3);
+        if (!text && !attachment) {
+          ack?.({ ok: false, error: "Invalid message or attachment." });
           return;
         }
 
@@ -299,6 +358,7 @@ export function registerSocketHandlers(deps: SocketDeps): void {
             senderUsername: user.username,
             recipientId: toUserId,
             message: text,
+            ...(attachment ? { attachment } : {}),
             ...(clientMsgId ? { clientMsgId } : {}),
           });
 
@@ -311,6 +371,7 @@ export function registerSocketHandlers(deps: SocketDeps): void {
               fromUsername: saved.senderUsername,
               toUserId,
               message: saved.message,
+              attachment: saved.attachment,
               createdAt: saved.createdAt,
               receiptStatus: saved.receiptStatus,
             };

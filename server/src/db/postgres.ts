@@ -50,9 +50,12 @@ export async function initDatabaseSchema(pool: Pool): Promise<void> {
         sender_username TEXT NOT NULL,
         recipient_id TEXT REFERENCES users(id) ON DELETE CASCADE,
         body TEXT NOT NULL,
+        attachment JSONB,
         client_msg_id TEXT,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+
+      ALTER TABLE messages ADD COLUMN IF NOT EXISTS attachment JSONB;
 
       CREATE INDEX IF NOT EXISTS idx_messages_conv_id
         ON messages (conversation_key, id DESC);

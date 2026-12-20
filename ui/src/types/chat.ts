@@ -44,12 +44,31 @@ export type ActiveTarget =
   | { type: "room"; roomId: string }
   | { type: "dm"; userId: string; username: string };
 
+export interface MessageAttachment {
+  key: string;
+  url: string;
+  contentType: string;
+  filename: string;
+  sizeBytes: number;
+}
+
+export interface PresignUploadResponse {
+  key: string;
+  filename: string;
+  contentType: string;
+  sizeBytes: number;
+  uploadUrl: string;
+  publicUrl: string;
+  expiresInSeconds: number;
+}
+
 export interface ServerRoomMessage {
   id: string;
   conversationKey: string;
   scope: "room";
   roomId: string;
   message: string;
+  attachment?: MessageAttachment | null;
   userId: string;
   username: string;
   createdAt: string;
@@ -65,6 +84,7 @@ export interface ServerDmMessage {
   fromUsername: string;
   toUserId: string;
   message: string;
+  attachment?: MessageAttachment | null;
   createdAt: string;
   port: number;
   receiptStatus?: "sent" | "delivered" | "read";
@@ -79,6 +99,7 @@ export interface StoredHistoryMessage {
   senderUsername: string;
   recipientId: string | null;
   message: string;
+  attachment?: MessageAttachment | null;
   createdAt: string;
   receiptStatus: "sent" | "delivered" | "read";
 }
@@ -122,6 +143,7 @@ export interface ChatMessage {
   conversationKey: string;
   scope: "room" | "dm";
   message: string;
+  attachment?: MessageAttachment | null;
   senderId: string;
   senderName: string;
   createdAt: string;
