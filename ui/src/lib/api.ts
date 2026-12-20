@@ -1,4 +1,4 @@
-import { DEFAULT_API_URL, type AuthResponse } from "@/types/chat";
+import type { AuthResponse } from "@/types/chat";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -19,14 +19,8 @@ export class ApiError extends Error {
   }
 }
 
-// Access tokens stay strictly in JS memory — never persisted in localStorage/sessionStorage.
-let memoryAccessToken: string | null = null;
-let apiBaseUrl = normalizeServerUrl(DEFAULT_API_URL);
-let refreshInFlight: Promise<AuthResponse | null> | null = null;
-const tokenListeners = new Set<(token: string | null) => void>();
-
-export function normalizeServerUrl(raw: string): string {
-  const trimmed = raw.trim().replace(/\/+$/, "");
+export function normalizeServerUrl(raw?: string | null): string {
+  const trimmed = (raw ?? "").trim().replace(/\/+$/, "");
   if (!trimmed) {
     return "http://localhost";
   }
@@ -36,8 +30,18 @@ export function normalizeServerUrl(raw: string): string {
   return `http://${trimmed}`;
 }
 
+function getDefaultApiUrl(): string {
+  return normalizeServerUrl(process.env.NEXT_PUBLIC_SOCKET_URL || "http://localhost");
+}
+
+// Access tokens stay strictly in JS memory — never persisted in localStorage/sessionStorage.
+let memoryAccessToken: string | null = null;
+let apiBaseUrl: string | null = null;
+let refreshInFlight: Promise<AuthResponse | null> | null = null;
+const tokenListeners = new Set<(token: string | null) => void>();
+
 export function getApiBaseUrl(): string {
-  return apiBaseUrl;
+  return apiBaseUrl ?? getDefaultApiUrl();
 }
 
 export function setApiBaseUrl(url: string): void {
@@ -101,7 +105,7 @@ export async function refreshAccessToken(): Promise<AuthResponse | null> {
 
   refreshInFlight = (async () => {
     try {
-      const res = await fetch(`${apiBaseUrl}/auth/refresh`, {
+      const res = await fetch(`${getApiBaseUrl()}/auth/refresh`, {
         method: "POST",
         credentials: "include",
       });
@@ -141,7 +145,7 @@ export async function apiFetchRaw(
   } = options;
   const targetBase = baseUrlOverride
     ? normalizeServerUrl(baseUrlOverride)
-    : apiBaseUrl;
+    : getApiBaseUrl();
 
   const headers = new Headers(rawHeaders);
   if (
