@@ -2,10 +2,13 @@
     debug
 }
 
-# Use :80 for local development. For production with automatic HTTPS, replace :80 with your domain (e.g. api.chat.tomdoes.tech).
+# Use :80 for local development. For production with automatic HTTPS, replace :80 with your domain.
 :80 {
     reverse_proxy chat-app-1:3001 chat-app-2:4000 chat-app-3:5000 {
         lb_policy ip_hash
+        lb_try_duration 3s
+        fail_duration 15s
+        max_fails 1
         health_uri /healthcheck
         health_interval 10s
         health_timeout 3s

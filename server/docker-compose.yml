@@ -17,6 +17,21 @@ services:
       timeout: 3s
       retries: 10
 
+  redis:
+    image: redis:7-alpine
+    container_name: relaychat-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   minio:
     image: cgr.dev/chainguard/minio:latest
     container_name: relaychat-minio
@@ -24,8 +39,8 @@ services:
     user: "0"
     command: server /data --console-address ":9001"
     environment:
-      - MINIO_ROOT_USER=relaychat
-      - MINIO_ROOT_PASSWORD=relaychat123
+      - MINIO_ROOT_USER=${S3_ACCESS_KEY_ID:-relaychat}
+      - MINIO_ROOT_PASSWORD=${S3_SECRET_ACCESS_KEY:-relaychat123}
       - MINIO_API_CORS_ALLOW_ORIGIN=*
     ports:
       - "9000:9000"
@@ -41,15 +56,21 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_healthy
       minio:
         condition: service_started
     ports:
       - "3001:3001"
     environment:
+      - NODE_ENV=${NODE_ENV:-development}
       - PORT=3001
       - CORS_ORIGIN=${CORS_ORIGIN:-http://localhost:3000}
-      - UPSTASH_REDIS_REST_URL=${UPSTASH_REDIS_REST_URL}
+      - REDIS_URL=${CLOUD_REDIS_URL:-redis://redis:6379}
       - JWT_SECRET=${JWT_SECRET:-dev-local-jwt-secret-change-in-prod}
+      - COOKIE_SECURE=${COOKIE_SECURE:-false}
+      - COOKIE_SAMESITE=${COOKIE_SAMESITE:-lax}
+      - COOKIE_DOMAIN=${COOKIE_DOMAIN:-}
       - DATABASE_URL=${CLOUD_DATABASE_URL:-postgres://relaychat:relaychat@postgres:5432/relaychat}
       - S3_ENDPOINT=${S3_ENDPOINT:-http://localhost:9000}
       - S3_INTERNAL_ENDPOINT=${S3_INTERNAL_ENDPOINT:-http://minio:9000}
@@ -66,6 +87,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_healthy
       minio:
         condition: service_started
       chat-app-1:
@@ -73,10 +96,14 @@ services:
     ports:
       - "4000:4000"
     environment:
+      - NODE_ENV=${NODE_ENV:-development}
       - PORT=4000
       - CORS_ORIGIN=${CORS_ORIGIN:-http://localhost:3000}
-      - UPSTASH_REDIS_REST_URL=${UPSTASH_REDIS_REST_URL}
+      - REDIS_URL=${CLOUD_REDIS_URL:-redis://redis:6379}
       - JWT_SECRET=${JWT_SECRET:-dev-local-jwt-secret-change-in-prod}
+      - COOKIE_SECURE=${COOKIE_SECURE:-false}
+      - COOKIE_SAMESITE=${COOKIE_SAMESITE:-lax}
+      - COOKIE_DOMAIN=${COOKIE_DOMAIN:-}
       - DATABASE_URL=${CLOUD_DATABASE_URL:-postgres://relaychat:relaychat@postgres:5432/relaychat}
       - S3_ENDPOINT=${S3_ENDPOINT:-http://localhost:9000}
       - S3_INTERNAL_ENDPOINT=${S3_INTERNAL_ENDPOINT:-http://minio:9000}
@@ -93,6 +120,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_healthy
       minio:
         condition: service_started
       chat-app-1:
@@ -100,10 +129,14 @@ services:
     ports:
       - "5000:5000"
     environment:
+      - NODE_ENV=${NODE_ENV:-development}
       - PORT=5000
       - CORS_ORIGIN=${CORS_ORIGIN:-http://localhost:3000}
-      - UPSTASH_REDIS_REST_URL=${UPSTASH_REDIS_REST_URL}
+      - REDIS_URL=${CLOUD_REDIS_URL:-redis://redis:6379}
       - JWT_SECRET=${JWT_SECRET:-dev-local-jwt-secret-change-in-prod}
+      - COOKIE_SECURE=${COOKIE_SECURE:-false}
+      - COOKIE_SAMESITE=${COOKIE_SAMESITE:-lax}
+      - COOKIE_DOMAIN=${COOKIE_DOMAIN:-}
       - DATABASE_URL=${CLOUD_DATABASE_URL:-postgres://relaychat:relaychat@postgres:5432/relaychat}
       - S3_ENDPOINT=${S3_ENDPOINT:-http://localhost:9000}
       - S3_INTERNAL_ENDPOINT=${S3_INTERNAL_ENDPOINT:-http://minio:9000}
@@ -132,6 +165,7 @@ services:
 
 volumes:
   postgres_data:
+  redis_data:
   minio_data:
   caddy_data:
   caddy_config:

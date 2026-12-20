@@ -1,4 +1,5 @@
-import { createHmac, randomUUID, timingSafeEqual } from "crypto";
+import { createHmac, timingSafeEqual } from "crypto";
+import { TOKEN_CONFIG } from "../config/env.js";
 
 export interface AuthUser {
   userId: string;
@@ -10,8 +11,6 @@ interface JwtPayload extends AuthUser {
   exp: number;
 }
 
-const TOKEN_TTL_SECONDS = 60 * 60 * 24; // 24 hours
-
 function toBase64Url(input: Buffer | string): string {
   return Buffer.from(input).toString("base64url");
 }
@@ -20,20 +19,23 @@ function fromBase64Url(input: string): string {
   return Buffer.from(input, "base64url").toString("utf8");
 }
 
-/** Normalizes and validates display names (2–24 characters). */
-export function sanitizeUsername(raw: unknown): string | null {
-  if (typeof raw !== "string") {
-    return null;
+export function extractBearerToken(
+  authorizationHeader: unknown
+): string | undefined {
+  if (
+    typeof authorizationHeader === "string" &&
+    authorizationHeader.startsWith("Bearer ")
+  ) {
+    return authorizationHeader.slice(7).trim() || undefined;
   }
-  const normalized = raw.trim().replace(/\s+/g, " ");
-  if (normalized.length < 2 || normalized.length > 24) {
-    return null;
-  }
-  return normalized;
+  return undefined;
 }
 
-/** Signs an HS256 JWT containing userId and username. */
-export function signAuthToken(user: AuthUser, secret: string): string {
+export function signAuthToken(
+  user: AuthUser,
+  secret: string,
+  ttlSeconds = TOKEN_CONFIG.ACCESS_TTL_SECONDS
+): string {
   const nowSeconds = Math.floor(Date.now() / 1000);
   const header = toBase64Url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
   const payload = toBase64Url(
@@ -41,7 +43,7 @@ export function signAuthToken(user: AuthUser, secret: string): string {
       userId: user.userId,
       username: user.username,
       iat: nowSeconds,
-      exp: nowSeconds + TOKEN_TTL_SECONDS,
+      exp: nowSeconds + ttlSeconds,
     } satisfies JwtPayload)
   );
 
@@ -53,7 +55,6 @@ export function signAuthToken(user: AuthUser, secret: string): string {
   return `${signingInput}.${signature}`;
 }
 
-/** Verifies an HS256 JWT signature and expiration, returning the user or null. */
 export function verifyAuthToken(
   token: unknown,
   secret: string
@@ -113,25 +114,4 @@ export function verifyAuthToken(
   } catch {
     return null;
   }
-}
-
-/** Creates a new user identity and signed session JWT. */
-export function createSession(
-  rawUsername: unknown,
-  secret: string
-): { token: string; user: AuthUser } | null {
-  const username = sanitizeUsername(rawUsername);
-  if (!username) {
-    return null;
-  }
-
-  const user: AuthUser = {
-    userId: randomUUID(),
-    username,
-  };
-
-  return {
-    token: signAuthToken(user, secret),
-    user,
-  };
 }

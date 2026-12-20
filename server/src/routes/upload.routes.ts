@@ -4,7 +4,7 @@ import {
   MAX_UPLOAD_BYTES,
   RATE_LIMITS,
 } from "../config/env.js";
-import { verifyAuthToken } from "../lib/auth.js";
+import { extractBearerToken, verifyAuthToken } from "../lib/auth.js";
 import { createPresignedPutUrl, type S3Config } from "../lib/s3-presign.js";
 import { generateUlid } from "../lib/ulid.js";
 import type { RateLimitService } from "../services/rate-limit.service.js";
@@ -29,17 +29,17 @@ export function registerUploadRoutes(
   const { s3, rateLimit, jwtSecret } = deps;
 
   app.post("/uploads/presign", async (request, reply) => {
-    const authHeader = request.headers.authorization;
-    const token = authHeader?.startsWith("Bearer ")
-      ? authHeader.slice(7)
-      : undefined;
+    const token = extractBearerToken(request.headers.authorization);
     const user = verifyAuthToken(token, jwtSecret);
     if (!user) {
-      return reply.code(401).send({ error: "Unauthorized" });
+      return reply
+        .code(401)
+        .send({ code: "UNAUTHORIZED", error: "Authentication required." });
     }
 
     if (!s3) {
       return reply.code(503).send({
+        code: "STORAGE_UNAVAILABLE",
         error: "Object storage is not configured on this server.",
       });
     }

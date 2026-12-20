@@ -3,7 +3,6 @@ import { DEFAULT_ROOMS } from "../config/env.js";
 
 const SCHEMA_LOCK_ID = 8842101;
 
-/** Creates a Postgres connection pool, enabling TLS automatically for cloud URLs (Neon/Supabase). */
 export function createDbPool(databaseUrl: string): Pool {
   const needsSsl =
     databaseUrl.includes("sslmode=require") ||
@@ -18,7 +17,7 @@ export function createDbPool(databaseUrl: string): Pool {
   });
 }
 
-/** Initializes database schema safely across concurrent multi-instance startups using a Postgres advisory lock. */
+// Serialized with a Postgres advisory lock so all 3 containers boot cleanly against an empty DB.
 export async function initDatabaseSchema(pool: Pool): Promise<void> {
   const client = await pool.connect();
 
@@ -29,11 +28,51 @@ export async function initDatabaseSchema(pool: Pool): Promise<void> {
       CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY,
         username TEXT NOT NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        email TEXT,
+        password_hash TEXT,
+        display_name TEXT,
+        is_guest BOOLEAN NOT NULL DEFAULT FALSE,
+        guest_expires_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        last_login_at TIMESTAMPTZ
       );
+
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS display_name TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS is_guest BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS guest_expires_at TIMESTAMPTZ;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMPTZ;
 
       CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower
         ON users (LOWER(username));
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower
+        ON users (LOWER(email))
+        WHERE email IS NOT NULL;
+
+      CREATE INDEX IF NOT EXISTS idx_users_guest_expires
+        ON users (guest_expires_at)
+        WHERE is_guest = TRUE;
+
+      CREATE TABLE IF NOT EXISTS refresh_tokens (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        family_id TEXT NOT NULL,
+        expires_at TIMESTAMPTZ NOT NULL,
+        revoked_at TIMESTAMPTZ,
+        replaced_by TEXT REFERENCES refresh_tokens(id) ON DELETE SET NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        user_agent TEXT,
+        ip TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_refresh_tokens_family
+        ON refresh_tokens (family_id);
+
+      CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user
+        ON refresh_tokens (user_id);
 
       CREATE TABLE IF NOT EXISTS rooms (
         id TEXT PRIMARY KEY,

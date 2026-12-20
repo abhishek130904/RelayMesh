@@ -1,5 +1,9 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { verifyAuthToken, type AuthUser } from "../lib/auth.js";
+import {
+  extractBearerToken,
+  verifyAuthToken,
+  type AuthUser,
+} from "../lib/auth.js";
 import {
   getDmConversationKey,
   type MessageService,
@@ -12,36 +16,45 @@ function authenticateRequest(
   reply: FastifyReply,
   jwtSecret: string
 ): AuthUser | null {
-  const authHeader = request.headers.authorization;
-  const token = authHeader?.startsWith("Bearer ")
-    ? authHeader.slice(7)
-    : undefined;
+  const token = extractBearerToken(request.headers.authorization);
   const user = verifyAuthToken(token, jwtSecret);
   if (!user) {
-    void reply.code(401).send({ error: "Unauthorized" });
+    void reply
+      .code(401)
+      .send({ code: "UNAUTHORIZED", error: "Authentication required." });
     return null;
   }
   return user;
 }
 
-/** Registers authenticated REST endpoints for user directory and message history. */
 export function registerChatRoutes(
   app: FastifyInstance,
   deps: {
     users: UserService;
     messages: MessageService;
     jwtSecret: string;
+    port: number;
   }
 ): void {
-  const { users, messages, jwtSecret } = deps;
+  const { users, messages, jwtSecret, port } = deps;
 
   app.get("/users", async (request, reply) => {
     const authUser = authenticateRequest(request, reply, jwtSecret);
     if (!authUser) {
       return;
     }
-    const list = await users.listUsers();
+    const query = request.query as { q?: string } | undefined;
+    const list = await users.searchDirectory(query?.q ?? "", authUser.userId);
     return { users: list };
+  });
+
+  app.get("/conversations", async (request, reply) => {
+    const authUser = authenticateRequest(request, reply, jwtSecret);
+    if (!authUser) {
+      return;
+    }
+    const dms = await messages.listDmConversationsForUser(authUser.userId);
+    return { dms };
   });
 
   app.get("/conversations/:scope/:targetId/messages", async (request, reply) => {
@@ -50,6 +63,7 @@ export function registerChatRoutes(
       return;
     }
 
+    const start = performance.now();
     const params = request.params as { scope?: string; targetId?: string };
     const query = request.query as { cursor?: string; limit?: string };
 
@@ -59,28 +73,46 @@ export function registerChatRoutes(
     if (params.scope === "room") {
       const roomId = sanitizeRoomId(params.targetId);
       if (!roomId) {
-        return reply.code(400).send({ error: "Invalid roomId" });
+        return reply
+          .code(400)
+          .send({ code: "INVALID_ROOM", error: "Invalid roomId." });
       }
-      return messages.getHistory(
+      const page = await messages.getHistory(
         `room:${roomId}`,
         cursor,
         Number.isFinite(limit) ? limit : 30
       );
+      const latencyMs = Number((performance.now() - start).toFixed(1));
+      return reply
+        .header("X-Cache-Status", page.source)
+        .header("X-Node-Port", String(port))
+        .header("X-Latency-Ms", String(latencyMs))
+        .send({ ...page, latencyMs, port });
     }
 
     if (params.scope === "dm") {
       const peerId = params.targetId?.trim();
       if (!peerId) {
-        return reply.code(400).send({ error: "Invalid peer userId" });
+        return reply
+          .code(400)
+          .send({ code: "INVALID_PEER", error: "Invalid peer userId." });
       }
       const conversationKey = getDmConversationKey(authUser.userId, peerId);
-      return messages.getHistory(
+      const page = await messages.getHistory(
         conversationKey,
         cursor,
         Number.isFinite(limit) ? limit : 30
       );
+      const latencyMs = Number((performance.now() - start).toFixed(1));
+      return reply
+        .header("X-Cache-Status", page.source)
+        .header("X-Node-Port", String(port))
+        .header("X-Latency-Ms", String(latencyMs))
+        .send({ ...page, latencyMs, port });
     }
 
-    return reply.code(400).send({ error: "Scope must be 'room' or 'dm'" });
+    return reply
+      .code(400)
+      .send({ code: "INVALID_SCOPE", error: "Scope must be 'room' or 'dm'." });
   });
 }

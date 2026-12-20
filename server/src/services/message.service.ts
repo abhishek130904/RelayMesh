@@ -36,6 +36,14 @@ export interface HistoryPage {
   source: "redis-cache" | "postgres";
 }
 
+export interface DmConversationSummary {
+  peerUserId: string;
+  peerUsername: string;
+  peerDisplayName: string;
+  lastMessageAt: string;
+  lastMessagePreview: string;
+}
+
 export interface ReceiptUpdateNotification {
   conversationKey: string;
   scope: "room" | "dm";
@@ -247,6 +255,51 @@ export class MessageService {
       nextCursor: hasMore && enriched[0] ? enriched[0].id : null,
       source: "postgres",
     };
+  }
+
+  async listDmConversationsForUser(
+    userId: string
+  ): Promise<DmConversationSummary[]> {
+    const res = await this.pool.query<{
+      peer_id: string;
+      peer_username: string;
+      peer_display_name: string | null;
+      created_at: Date;
+      body: string;
+      has_attachment: boolean;
+    }>(
+      `SELECT DISTINCT ON (peer_id)
+         peer.id AS peer_id,
+         peer.username AS peer_username,
+         peer.display_name AS peer_display_name,
+         m.created_at,
+         m.body,
+         (m.attachment IS NOT NULL) AS has_attachment
+       FROM (
+         SELECT
+           CASE WHEN sender_id = $1 THEN recipient_id ELSE sender_id END AS peer_id,
+           id,
+           created_at,
+           body,
+           attachment
+         FROM messages
+         WHERE scope = 'dm'
+           AND (sender_id = $1 OR recipient_id = $1)
+       ) m
+       JOIN users peer ON peer.id = m.peer_id
+       ORDER BY peer_id, m.id DESC`,
+      [userId]
+    );
+
+    return res.rows
+      .map((r) => ({
+        peerUserId: r.peer_id,
+        peerUsername: r.peer_username,
+        peerDisplayName: r.peer_display_name || r.peer_username,
+        lastMessageAt: r.created_at.toISOString(),
+        lastMessagePreview: r.body || (r.has_attachment ? "Sent an image" : ""),
+      }))
+      .sort((a, b) => b.lastMessageAt.localeCompare(a.lastMessageAt));
   }
 
   async recordReceipts(

@@ -62,10 +62,10 @@ async function main() {
   });
   console.log("Healthcheck Benchmark:", JSON.stringify(healthStats));
 
-  const authRes = await fetch(`${BASE_URL}/auth/session`, {
+  const authRes = await fetch(`${BASE_URL}/auth/guest`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ username: "LoadTester" }),
+    body: JSON.stringify({}),
   });
 
   if (!authRes.ok) {
@@ -73,7 +73,7 @@ async function main() {
     return;
   }
 
-  const { token } = await authRes.json();
+  const { accessToken: token } = await authRes.json();
 
   // Warm cache once before benchmarking reads
   await fetch(`${BASE_URL}/conversations/room/general/messages?limit=30`, {
