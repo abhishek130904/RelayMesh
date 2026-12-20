@@ -1,15 +1,22 @@
-import { randomUUID } from "crypto";
 import type { Redis } from "ioredis";
 import type { Server, Socket } from "socket.io";
-import { CHANNELS, DEFAULT_ROOMS, MAX_MESSAGE_LENGTH } from "../config/env.js";
+import {
+  CHANNELS,
+  DEFAULT_ROOMS,
+  MAX_MESSAGE_LENGTH,
+  RATE_LIMITS,
+} from "../config/env.js";
 import { verifyAuthToken, type AuthUser } from "../lib/auth.js";
+import type { MessageService } from "../services/message.service.js";
 import type { PresenceService } from "../services/presence.service.js";
+import type { RateLimitService } from "../services/rate-limit.service.js";
 import { RoomService, sanitizeRoomId } from "../services/room.service.js";
 import {
   publishPresence,
   publishRooms,
   type PublishedDmMessage,
   type PublishedRoomMessage,
+  type PublishedTypingEvent,
 } from "./pubsub.js";
 
 interface SocketDeps {
@@ -17,8 +24,19 @@ interface SocketDeps {
   publisher: Redis;
   presence: PresenceService;
   rooms: RoomService;
+  messages: MessageService;
+  rateLimit: RateLimitService;
   port: number;
   jwtSecret: string;
+}
+
+interface SendAck {
+  ok: boolean;
+  id?: string;
+  createdAt?: string;
+  error?: string;
+  rateLimited?: boolean;
+  retryAfterMs?: number;
 }
 
 function sanitizeMessageText(raw: unknown): string | null {
@@ -32,9 +50,50 @@ function sanitizeMessageText(raw: unknown): string | null {
   return trimmed;
 }
 
+async function checkMessageRateLimit(
+  socket: Socket,
+  rateLimit: RateLimitService,
+  userId: string
+): Promise<{ allowed: boolean; error?: string; retryAfterMs?: number }> {
+  const result = await rateLimit.consume(
+    `msg:${userId}`,
+    RATE_LIMITS.MESSAGE_LIMIT,
+    RATE_LIMITS.MESSAGE_WINDOW_MS
+  );
+
+  if (result.allowed) {
+    return { allowed: true };
+  }
+
+  const seconds = Math.max(1, Math.ceil(result.retryAfterMs / 1000));
+  const error = `Rate limit exceeded (max ${RATE_LIMITS.MESSAGE_LIMIT} messages / ${RATE_LIMITS.MESSAGE_WINDOW_MS / 1000}s). Wait ${seconds}s.`;
+
+  socket.emit(CHANNELS.RATE_LIMITED, {
+    error,
+    retryAfterMs: result.retryAfterMs,
+    limit: RATE_LIMITS.MESSAGE_LIMIT,
+    windowMs: RATE_LIMITS.MESSAGE_WINDOW_MS,
+  });
+
+  return {
+    allowed: false,
+    error,
+    retryAfterMs: result.retryAfterMs,
+  };
+}
+
 /** Registers Socket.IO handshake auth middleware and per-socket event handlers. */
 export function registerSocketHandlers(deps: SocketDeps): void {
-  const { io, publisher, presence, rooms, port, jwtSecret } = deps;
+  const {
+    io,
+    publisher,
+    presence,
+    rooms,
+    messages,
+    rateLimit,
+    port,
+    jwtSecret,
+  } = deps;
 
   io.use((socket, next) => {
     const handshakeAuth = socket.handshake.auth as
@@ -83,7 +142,10 @@ export function registerSocketHandlers(deps: SocketDeps): void {
         }
 
         await socket.join(`room:${roomId}`);
-        const { added, rooms: updatedRooms } = await rooms.addRoom(roomId);
+        const { added, rooms: updatedRooms } = await rooms.addRoom(
+          roomId,
+          user.userId
+        );
         if (added) {
           await publishRooms(publisher, updatedRooms);
         }
@@ -102,60 +164,246 @@ export function registerSocketHandlers(deps: SocketDeps): void {
 
     socket.on(
       CHANNELS.ROOM_MESSAGE,
-      async (payload?: { roomId?: unknown; message?: unknown }) => {
+      async (
+        payload?: {
+          roomId?: unknown;
+          message?: unknown;
+          clientMsgId?: unknown;
+        },
+        ack?: (res: SendAck) => void
+      ) => {
         const roomId = sanitizeRoomId(payload?.roomId);
         const text = sanitizeMessageText(payload?.message);
         if (!roomId || !text) {
+          ack?.({ ok: false, error: "Invalid room or message." });
+          return;
+        }
+
+        const rateCheck = await checkMessageRateLimit(
+          socket,
+          rateLimit,
+          user.userId
+        );
+        if (!rateCheck.allowed) {
+          ack?.({
+            ok: false,
+            rateLimited: true,
+            ...(rateCheck.error ? { error: rateCheck.error } : {}),
+            ...(rateCheck.retryAfterMs !== undefined
+              ? { retryAfterMs: rateCheck.retryAfterMs }
+              : {}),
+          });
           return;
         }
 
         if (!socket.rooms.has(`room:${roomId}`)) {
           await socket.join(`room:${roomId}`);
-          const { added, rooms: updatedRooms } = await rooms.addRoom(roomId);
+          const { added, rooms: updatedRooms } = await rooms.addRoom(
+            roomId,
+            user.userId
+          );
           if (added) {
             await publishRooms(publisher, updatedRooms);
           }
         }
 
-        const outgoing: PublishedRoomMessage = {
-          id: randomUUID(),
-          scope: "room",
-          roomId,
-          message: text,
-          userId: user.userId,
-          username: user.username,
-          createdAt: new Date().toISOString(),
-        };
+        const clientMsgId =
+          typeof payload?.clientMsgId === "string" && payload.clientMsgId.trim()
+            ? payload.clientMsgId.trim()
+            : undefined;
 
-        await publisher.publish(
-          CHANNELS.ROOM_MESSAGE,
-          JSON.stringify(outgoing)
-        );
+        try {
+          const { saved, duplicate } = await messages.saveMessage({
+            scope: "room",
+            roomId,
+            senderId: user.userId,
+            senderUsername: user.username,
+            message: text,
+            ...(clientMsgId ? { clientMsgId } : {}),
+          });
+
+          if (!duplicate) {
+            const outgoing: PublishedRoomMessage = {
+              id: saved.id,
+              conversationKey: saved.conversationKey,
+              scope: "room",
+              roomId,
+              message: saved.message,
+              userId: saved.senderId,
+              username: saved.senderUsername,
+              createdAt: saved.createdAt,
+              receiptStatus: saved.receiptStatus,
+            };
+
+            await publisher.publish(
+              CHANNELS.ROOM_MESSAGE,
+              JSON.stringify(outgoing)
+            );
+          }
+
+          ack?.({ ok: true, id: saved.id, createdAt: saved.createdAt });
+        } catch (err) {
+          console.error("Failed to save room message:", err);
+          ack?.({ ok: false, error: "Failed to persist message." });
+        }
       }
     );
 
     socket.on(
       CHANNELS.DM_MESSAGE,
-      async (payload?: { toUserId?: unknown; message?: unknown }) => {
+      async (
+        payload?: {
+          toUserId?: unknown;
+          message?: unknown;
+          clientMsgId?: unknown;
+        },
+        ack?: (res: SendAck) => void
+      ) => {
         if (typeof payload?.toUserId !== "string" || !payload.toUserId.trim()) {
+          ack?.({ ok: false, error: "Invalid recipient." });
           return;
         }
         const text = sanitizeMessageText(payload.message);
         if (!text) {
+          ack?.({ ok: false, error: "Invalid message." });
           return;
         }
 
-        const outgoing: PublishedDmMessage = {
-          id: randomUUID(),
-          scope: "dm",
-          fromUserId: user.userId,
-          fromUsername: user.username,
-          toUserId: payload.toUserId.trim(),
-          message: text,
-          createdAt: new Date().toISOString(),
-        };
+        const rateCheck = await checkMessageRateLimit(
+          socket,
+          rateLimit,
+          user.userId
+        );
+        if (!rateCheck.allowed) {
+          ack?.({
+            ok: false,
+            rateLimited: true,
+            ...(rateCheck.error ? { error: rateCheck.error } : {}),
+            ...(rateCheck.retryAfterMs !== undefined
+              ? { retryAfterMs: rateCheck.retryAfterMs }
+              : {}),
+          });
+          return;
+        }
 
-        await publisher.publish(CHANNELS.DM_MESSAGE, JSON.stringify(outgoing));
+        const toUserId = payload.toUserId.trim();
+        const clientMsgId =
+          typeof payload?.clientMsgId === "string" && payload.clientMsgId.trim()
+            ? payload.clientMsgId.trim()
+            : undefined;
+
+        try {
+          const { saved, duplicate } = await messages.saveMessage({
+            scope: "dm",
+            senderId: user.userId,
+            senderUsername: user.username,
+            recipientId: toUserId,
+            message: text,
+            ...(clientMsgId ? { clientMsgId } : {}),
+          });
+
+          if (!duplicate) {
+            const outgoing: PublishedDmMessage = {
+              id: saved.id,
+              conversationKey: saved.conversationKey,
+              scope: "dm",
+              fromUserId: saved.senderId,
+              fromUsername: saved.senderUsername,
+              toUserId,
+              message: saved.message,
+              createdAt: saved.createdAt,
+              receiptStatus: saved.receiptStatus,
+            };
+
+            await publisher.publish(
+              CHANNELS.DM_MESSAGE,
+              JSON.stringify(outgoing)
+            );
+          }
+
+          ack?.({ ok: true, id: saved.id, createdAt: saved.createdAt });
+        } catch (err) {
+          console.error("Failed to save DM message:", err);
+          ack?.({ ok: false, error: "Failed to persist DM." });
+        }
+      }
+    );
+
+    socket.on(
+      CHANNELS.TYPING,
+      async (payload?: {
+        scope?: unknown;
+        targetId?: unknown;
+        isTyping?: unknown;
+      }) => {
+        if (
+          typeof payload?.targetId !== "string" ||
+          typeof payload?.isTyping !== "boolean"
+        ) {
+          return;
+        }
+
+        if (payload.scope === "room") {
+          const roomId = sanitizeRoomId(payload.targetId);
+          if (!roomId) {
+            return;
+          }
+          const event: PublishedTypingEvent = {
+            scope: "room",
+            roomId,
+            userId: user.userId,
+            username: user.username,
+            isTyping: payload.isTyping,
+          };
+          await publisher.publish(CHANNELS.TYPING, JSON.stringify(event));
+          return;
+        }
+
+        if (payload.scope === "dm" && payload.targetId.trim()) {
+          const event: PublishedTypingEvent = {
+            scope: "dm",
+            toUserId: payload.targetId.trim(),
+            userId: user.userId,
+            username: user.username,
+            isTyping: payload.isTyping,
+          };
+          await publisher.publish(CHANNELS.TYPING, JSON.stringify(event));
+        }
+      }
+    );
+
+    socket.on(
+      CHANNELS.MESSAGE_ACK,
+      async (payload?: { messageIds?: unknown; status?: unknown }) => {
+        if (
+          !Array.isArray(payload?.messageIds) ||
+          (payload.status !== "delivered" && payload.status !== "read")
+        ) {
+          return;
+        }
+
+        const ids = payload.messageIds.filter(
+          (id): id is string => typeof id === "string" && id.trim().length > 0
+        );
+        if (ids.length === 0) {
+          return;
+        }
+
+        try {
+          const notifications = await messages.recordReceipts(
+            user.userId,
+            ids,
+            payload.status
+          );
+          for (const notif of notifications) {
+            await publisher.publish(
+              CHANNELS.RECEIPT_UPDATED,
+              JSON.stringify(notif)
+            );
+          }
+        } catch (err) {
+          console.error("Failed to record message receipts:", err);
+        }
       }
     );
 

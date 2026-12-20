@@ -1,4 +1,5 @@
 import type { Redis } from "ioredis";
+import type { Pool } from "pg";
 import { DEFAULT_ROOMS } from "../config/env.js";
 
 const ROOMS_SET_KEY = "chat:rooms";
@@ -19,44 +20,68 @@ export function sanitizeRoomId(raw: unknown): string | null {
   return normalized;
 }
 
-/** Manages shared chat rooms in Redis across all server instances. */
+function sortRooms(rooms: string[]): string[] {
+  const defaultOrder = new Map<string, number>(
+    DEFAULT_ROOMS.map((room, index) => [room, index])
+  );
+
+  return [...rooms].sort((a, b) => {
+    const idxA = defaultOrder.get(a);
+    const idxB = defaultOrder.get(b);
+    if (idxA !== undefined && idxB !== undefined) {
+      return idxA - idxB;
+    }
+    if (idxA !== undefined) {
+      return -1;
+    }
+    if (idxB !== undefined) {
+      return 1;
+    }
+    return a.localeCompare(b);
+  });
+}
+
+/** Manages shared chat rooms backed by Postgres and cached in a Redis Set. */
 export class RoomService {
-  constructor(private readonly redis: Redis) {}
+  constructor(
+    private readonly redis: Redis,
+    private readonly pool: Pool
+  ) {}
 
   async ensureAndList(): Promise<string[]> {
-    const existing = await this.redis.smembers(ROOMS_SET_KEY);
-    const missingDefaults = DEFAULT_ROOMS.filter(
-      (room) => !existing.includes(room)
-    );
-
-    if (missingDefaults.length > 0) {
-      await this.redis.sadd(ROOMS_SET_KEY, ...missingDefaults);
+    const cached = await this.redis.smembers(ROOMS_SET_KEY);
+    if (cached.length >= DEFAULT_ROOMS.length) {
+      return sortRooms(cached);
     }
 
-    const all = await this.redis.smembers(ROOMS_SET_KEY);
-    const defaultOrder = new Map<string, number>(
-      DEFAULT_ROOMS.map((room, index) => [room, index])
+    const dbRes = await this.pool.query<{ id: string }>(
+      "SELECT id FROM rooms ORDER BY created_at ASC"
     );
+    const dbRooms = dbRes.rows.map((r) => r.id);
 
-    return all.sort((a, b) => {
-      const idxA = defaultOrder.get(a);
-      const idxB = defaultOrder.get(b);
-      if (idxA !== undefined && idxB !== undefined) {
-        return idxA - idxB;
-      }
-      if (idxA !== undefined) {
-        return -1;
-      }
-      if (idxB !== undefined) {
-        return 1;
-      }
-      return a.localeCompare(b);
-    });
+    if (dbRooms.length > 0) {
+      await this.redis.sadd(ROOMS_SET_KEY, ...dbRooms);
+    }
+
+    return sortRooms(dbRooms);
   }
 
-  async addRoom(roomId: string): Promise<{ added: boolean; rooms: string[] }> {
-    const addedCount = await this.redis.sadd(ROOMS_SET_KEY, roomId);
-    const rooms = await this.ensureAndList();
-    return { added: addedCount > 0, rooms };
+  async addRoom(
+    roomId: string,
+    createdBy?: string
+  ): Promise<{ added: boolean; rooms: string[] }> {
+    const insertRes = await this.pool.query(
+      "INSERT INTO rooms (id, created_by) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
+      [roomId, createdBy ?? null]
+    );
+    await this.redis.sadd(ROOMS_SET_KEY, roomId);
+
+    const dbRes = await this.pool.query<{ id: string }>("SELECT id FROM rooms");
+    const rooms = sortRooms(dbRes.rows.map((r) => r.id));
+
+    return {
+      added: (insertRes.rowCount ?? 0) > 0,
+      rooms,
+    };
   }
 }

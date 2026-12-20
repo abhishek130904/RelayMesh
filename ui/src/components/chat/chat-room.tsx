@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { io, type Socket } from "socket.io-client";
 import {
   AlertTriangle,
+  Database,
   Hash,
   Lock,
   LogOut,
@@ -15,6 +16,7 @@ import {
   Trash2,
   Users,
   X,
+  Zap,
 } from "lucide-react";
 import { cn } from "cn";
 import { Badge } from "@/components/ui/badge";
@@ -30,18 +32,29 @@ import {
 import {
   DM_MESSAGE_CHANNEL,
   JOIN_ROOM_CHANNEL,
+  MESSAGE_ACK_CHANNEL,
   PRESENCE_UPDATED_CHANNEL,
+  RATE_LIMITED_CHANNEL,
+  RECEIPT_UPDATED_CHANNEL,
   ROOM_MESSAGE_CHANNEL,
   ROOMS_UPDATED_CHANNEL,
-  getConversationKey,
+  TYPING_CHANNEL,
+  getUiConversationKey,
   type ActiveTarget,
   type AuthSession,
+  type AuthUser,
   type ChatMessage,
   type ConnectionStatus,
   type HealthcheckState,
+  type HistoryResponse,
   type PresenceSnapshot,
+  type RateLimitEvent,
+  type ReceiptStatus,
+  type ReceiptUpdateEvent,
   type ServerDmMessage,
   type ServerRoomMessage,
+  type StoredHistoryMessage,
+  type TypingEvent,
 } from "@/types/chat";
 
 const DEFAULT_SOCKET_URL = normalizeServerUrl(
@@ -51,22 +64,69 @@ const DEFAULT_SOCKET_URL = normalizeServerUrl(
 const SESSION_STORAGE_KEY = "relaychat_session";
 const DEFAULT_ROOMS = ["general", "engineering", "random"];
 
+const RECEIPT_RANK: Record<ReceiptStatus, number> = {
+  sending: 0,
+  sent: 1,
+  delivered: 2,
+  read: 3,
+};
+
+function upgradeReceipt(
+  current: ReceiptStatus,
+  incoming: ReceiptStatus
+): ReceiptStatus {
+  return RECEIPT_RANK[incoming] > RECEIPT_RANK[current] ? incoming : current;
+}
+
+function historyToChatMessage(
+  msg: StoredHistoryMessage,
+  currentUserId: string
+): ChatMessage {
+  const isSelf = msg.senderId === currentUserId;
+  const conversationKey =
+    msg.scope === "room"
+      ? `room:${msg.roomId ?? "general"}`
+      : `dm:${isSelf ? (msg.recipientId ?? msg.senderId) : msg.senderId}`;
+
+  return {
+    id: msg.id,
+    conversationKey,
+    scope: msg.scope,
+    message: msg.message,
+    senderId: msg.senderId,
+    senderName: msg.senderUsername,
+    createdAt: msg.createdAt,
+    port: 0,
+    isSelf,
+    receiptStatus: msg.receiptStatus ?? "sent",
+  };
+}
+
 async function probeHealthcheck(
   endpoint: string,
   signal?: AbortSignal
 ): Promise<HealthcheckState> {
   try {
     const response = await fetch(`${endpoint}/healthcheck`, { signal });
+    const data = (await response.json()) as {
+      status?: string;
+      port?: number;
+      dependencies?: { postgres?: string; redis?: string };
+    };
     if (!response.ok) {
       return {
         state: "error",
-        detail: `HTTP ${response.status}`,
+        port: data.port,
+        postgres: data.dependencies?.postgres,
+        redis: data.dependencies?.redis,
+        detail: data.status === "degraded" ? "DB/Redis degraded" : `HTTP ${response.status}`,
       };
     }
-    const data = (await response.json()) as { status?: string; port?: number };
     return {
       state: "ok",
       port: data.port,
+      postgres: data.dependencies?.postgres,
+      redis: data.dependencies?.redis,
     };
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") {
@@ -135,26 +195,74 @@ export function ChatRoom() {
     type: "room",
     roomId: "general",
   });
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [messagesByKey, setMessagesByKey] = useState<
+    Record<string, ChatMessage[]>
+  >({});
+  const [cursorByKey, setCursorByKey] = useState<Record<string, string | null>>(
+    {}
+  );
+  const [hasMoreByKey, setHasMoreByKey] = useState<Record<string, boolean>>({});
+  const [sourceByKey, setSourceByKey] = useState<
+    Record<string, "redis-cache" | "postgres">
+  >({});
+  const [loadingHistoryKey, setLoadingHistoryKey] = useState<string | null>(
+    null
+  );
+  const [loadingOlderKey, setLoadingOlderKey] = useState<string | null>(null);
   const [unreadByKey, setUnreadByKey] = useState<Record<string, number>>({});
   const [dmPeers, setDmPeers] = useState<Record<string, string>>({});
+  const [typingByKey, setTypingByKey] = useState<
+    Record<string, Record<string, { username: string; expiresAt: number }>>
+  >({});
   const [healthcheck, setHealthcheck] = useState<HealthcheckState>({
     state: "idle",
   });
+  const [rateLimitWarning, setRateLimitWarning] = useState<string | null>(null);
   const [isDark, setIsDark] = useState(true);
   const [showMobilePanel, setShowMobilePanel] = useState(false);
 
   const socketRef = useRef<Socket | null>(null);
-  const activeKeyRef = useRef<string>(getConversationKey(activeTarget));
+  const activeKeyRef = useRef<string>(getUiConversationKey(activeTarget));
   const customRoomsRef = useRef<Set<string>>(new Set());
+  const loadedKeysRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    activeKeyRef.current = getConversationKey(activeTarget);
+    activeKeyRef.current = getUiConversationKey(activeTarget);
   }, [activeTarget]);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", isDark);
   }, [isDark]);
+
+  // Periodically clear expired typing indicators
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const now = Date.now();
+      setTypingByKey((prev) => {
+        let changed = false;
+        const next: typeof prev = {};
+        for (const [key, usersMap] of Object.entries(prev)) {
+          const activeUsers: Record<
+            string,
+            { username: string; expiresAt: number }
+          > = {};
+          for (const [uid, info] of Object.entries(usersMap)) {
+            if (info.expiresAt > now) {
+              activeUsers[uid] = info;
+            } else {
+              changed = true;
+            }
+          }
+          if (Object.keys(activeUsers).length > 0) {
+            next[key] = activeUsers;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }, 1000);
+
+    return () => clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -174,6 +282,122 @@ export function ChatRoom() {
     // Only restore session once on initial mount
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Load known users directory whenever authenticated or endpoint changes
+  useEffect(() => {
+    if (!session) {
+      return;
+    }
+
+    const controller = new AbortController();
+    void fetch(`${endpoint}/users`, {
+      headers: { Authorization: `Bearer ${session.token}` },
+      signal: controller.signal,
+    })
+      .then((res) => (res.ok ? (res.json() as Promise<{ users: AuthUser[] }>) : null))
+      .then((data) => {
+        if (!data || controller.signal.aborted) {
+          return;
+        }
+        setDmPeers((prev) => {
+          const next = { ...prev };
+          for (const u of data.users) {
+            next[u.userId] = u.username;
+          }
+          return next;
+        });
+      })
+      .catch(() => {
+        // Ignore directory fetch errors while disconnected
+      });
+
+    return () => controller.abort();
+  }, [endpoint, reconnectSeq, session]);
+
+  const ackMessagesRead = useCallback(
+    (msgs: ChatMessage[], currentUserId: string) => {
+      const unreadIds = msgs
+        .filter((m) => m.senderId !== currentUserId && m.receiptStatus !== "read")
+        .map((m) => m.id);
+      if (unreadIds.length > 0) {
+        socketRef.current?.emit(MESSAGE_ACK_CHANNEL, {
+          messageIds: unreadIds,
+          status: "read",
+        });
+      }
+    },
+    []
+  );
+
+  // Load initial page of history when switching conversations (cache-aside on server)
+  useEffect(() => {
+    if (!session) {
+      return;
+    }
+
+    const key = getUiConversationKey(activeTarget);
+    if (loadedKeysRef.current.has(key)) {
+      const existing = messagesByKey[key] ?? [];
+      ackMessagesRead(existing, session.user.userId);
+      return;
+    }
+
+    const controller = new AbortController();
+    const targetId =
+      activeTarget.type === "room" ? activeTarget.roomId : activeTarget.userId;
+
+    void Promise.resolve().then(() => {
+      if (!controller.signal.aborted) {
+        setLoadingHistoryKey(key);
+      }
+    });
+
+    void fetch(
+      `${endpoint}/conversations/${activeTarget.type}/${encodeURIComponent(targetId)}/messages?limit=30`,
+      {
+        headers: { Authorization: `Bearer ${session.token}` },
+        signal: controller.signal,
+      }
+    )
+      .then((res) =>
+        res.ok ? (res.json() as Promise<HistoryResponse>) : null
+      )
+      .then((data) => {
+        if (!data || controller.signal.aborted) {
+          return;
+        }
+        loadedKeysRef.current.add(key);
+
+        const mapped = data.messages.map((m) =>
+          historyToChatMessage(m, session.user.userId)
+        );
+
+        setMessagesByKey((prev) => {
+          const existing = prev[key] ?? [];
+          const existingIds = new Set(mapped.map((m) => m.id));
+          const liveOnly = existing.filter((m) => !existingIds.has(m.id));
+          return {
+            ...prev,
+            [key]: [...mapped, ...liveOnly],
+          };
+        });
+        setCursorByKey((prev) => ({ ...prev, [key]: data.nextCursor }));
+        setHasMoreByKey((prev) => ({ ...prev, [key]: data.hasMore }));
+        setSourceByKey((prev) => ({ ...prev, [key]: data.source }));
+
+        ackMessagesRead(mapped, session.user.userId);
+      })
+      .catch(() => {
+        // Ignore transient history load errors
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setLoadingHistoryKey((curr) => (curr === key ? null : curr));
+        }
+      });
+
+    return () => controller.abort();
+  }, [activeTarget, endpoint, session, ackMessagesRead, messagesByKey]);
 
   useEffect(() => {
     if (!session) {
@@ -210,7 +434,6 @@ export function ChatRoom() {
       setTransport(socket.io.engine.transport.name);
       socket.io.engine.on("upgrade", handleUpgrade);
 
-      // Re-join any custom rooms when switching cluster nodes or reconnecting
       for (const roomId of customRoomsRef.current) {
         socket.emit(JOIN_ROOM_CHANNEL, { roomId });
       }
@@ -264,20 +487,61 @@ export function ChatRoom() {
       }
     );
 
-    socket.on(
-      ROOMS_UPDATED_CHANNEL,
-      (payload?: { rooms?: unknown }) => {
-        if (!Array.isArray(payload?.rooms)) {
-          return;
-        }
-        const validRooms = payload.rooms.filter(
-          (item): item is string => typeof item === "string"
-        );
-        if (validRooms.length > 0) {
-          setRooms(validRooms);
-        }
+    socket.on(ROOMS_UPDATED_CHANNEL, (payload?: { rooms?: unknown }) => {
+      if (!Array.isArray(payload?.rooms)) {
+        return;
       }
-    );
+      const validRooms = payload.rooms.filter(
+        (item): item is string => typeof item === "string"
+      );
+      if (validRooms.length > 0) {
+        setRooms(validRooms);
+      }
+    });
+
+    const mergeIncomingMessage = (
+      conversationKey: string,
+      incoming: ChatMessage
+    ) => {
+      setMessagesByKey((prev) => {
+        const list = prev[conversationKey] ?? [];
+
+        const existingIdx = list.findIndex((m) => m.id === incoming.id);
+        if (existingIdx !== -1) {
+          const updated = [...list];
+          const existing = updated[existingIdx]!;
+          updated[existingIdx] = {
+            ...existing,
+            port: incoming.port || existing.port,
+            receiptStatus: upgradeReceipt(
+              existing.receiptStatus,
+              incoming.receiptStatus
+            ),
+          };
+          return { ...prev, [conversationKey]: updated };
+        }
+
+        // Replace matching optimistic 'sending' entry if Pub/Sub beats the ack callback
+        if (incoming.isSelf) {
+          const pendingIdx = list.findIndex(
+            (m) =>
+              m.isSelf &&
+              m.receiptStatus === "sending" &&
+              m.message === incoming.message
+          );
+          if (pendingIdx !== -1) {
+            const updated = [...list];
+            updated[pendingIdx] = {
+              ...incoming,
+              receiptStatus: "sent",
+            };
+            return { ...prev, [conversationKey]: updated };
+          }
+        }
+
+        return { ...prev, [conversationKey]: [...list, incoming] };
+      });
+    };
 
     socket.on(ROOM_MESSAGE_CHANNEL, (payload?: ServerRoomMessage) => {
       if (!payload || typeof payload.message !== "string" || !payload.roomId) {
@@ -287,31 +551,32 @@ export function ChatRoom() {
       const conversationKey = `room:${payload.roomId}`;
       const isSelf = payload.userId === session.user.userId;
 
-      setMessages((prev) => {
-        if (prev.some((item) => item.id === payload.id)) {
-          return prev;
-        }
-        return [
-          ...prev,
-          {
-            id: payload.id || crypto.randomUUID(),
-            conversationKey,
-            scope: "room",
-            message: payload.message,
-            senderId: payload.userId,
-            senderName: payload.username || "Unknown",
-            createdAt: payload.createdAt || new Date().toISOString(),
-            port: Number(payload.port) || 0,
-            isSelf,
-          },
-        ];
+      mergeIncomingMessage(conversationKey, {
+        id: payload.id,
+        conversationKey,
+        scope: "room",
+        message: payload.message,
+        senderId: payload.userId,
+        senderName: payload.username || "Unknown",
+        createdAt: payload.createdAt || new Date().toISOString(),
+        port: Number(payload.port) || 0,
+        isSelf,
+        receiptStatus: payload.receiptStatus ?? "sent",
       });
 
-      if (activeKeyRef.current !== conversationKey) {
-        setUnreadByKey((prev) => ({
-          ...prev,
-          [conversationKey]: (prev[conversationKey] ?? 0) + 1,
-        }));
+      if (!isSelf) {
+        const isActive = activeKeyRef.current === conversationKey;
+        socket.emit(MESSAGE_ACK_CHANNEL, {
+          messageIds: [payload.id],
+          status: isActive ? "read" : "delivered",
+        });
+
+        if (!isActive) {
+          setUnreadByKey((prev) => ({
+            ...prev,
+            [conversationKey]: (prev[conversationKey] ?? 0) + 1,
+          }));
+        }
       }
     });
 
@@ -332,36 +597,115 @@ export function ChatRoom() {
         );
       }
 
-      setMessages((prev) => {
-        if (prev.some((item) => item.id === payload.id)) {
-          return prev;
-        }
-        return [
-          ...prev,
-          {
-            id: payload.id || crypto.randomUUID(),
-            conversationKey,
-            scope: "dm",
-            message: payload.message,
-            senderId: payload.fromUserId,
-            senderName: payload.fromUsername || "Unknown",
-            createdAt: payload.createdAt || new Date().toISOString(),
-            port: Number(payload.port) || 0,
-            isSelf,
-          },
-        ];
+      mergeIncomingMessage(conversationKey, {
+        id: payload.id,
+        conversationKey,
+        scope: "dm",
+        message: payload.message,
+        senderId: payload.fromUserId,
+        senderName: payload.fromUsername || "Unknown",
+        createdAt: payload.createdAt || new Date().toISOString(),
+        port: Number(payload.port) || 0,
+        isSelf,
+        receiptStatus: payload.receiptStatus ?? "sent",
       });
 
-      if (activeKeyRef.current !== conversationKey) {
-        setUnreadByKey((prev) => ({
-          ...prev,
-          [conversationKey]: (prev[conversationKey] ?? 0) + 1,
-        }));
+      if (!isSelf) {
+        const isActive = activeKeyRef.current === conversationKey;
+        socket.emit(MESSAGE_ACK_CHANNEL, {
+          messageIds: [payload.id],
+          status: isActive ? "read" : "delivered",
+        });
+
+        if (!isActive) {
+          setUnreadByKey((prev) => ({
+            ...prev,
+            [conversationKey]: (prev[conversationKey] ?? 0) + 1,
+          }));
+        }
       }
+    });
+
+    socket.on(TYPING_CHANNEL, (payload?: TypingEvent) => {
+      if (!payload || payload.userId === session.user.userId) {
+        return;
+      }
+
+      const key =
+        payload.scope === "room" && payload.roomId
+          ? `room:${payload.roomId}`
+          : payload.scope === "dm"
+            ? `dm:${payload.userId}`
+            : null;
+      if (!key) {
+        return;
+      }
+
+      setTypingByKey((prev) => {
+        const current = { ...(prev[key] ?? {}) };
+        if (payload.isTyping) {
+          current[payload.userId] = {
+            username: payload.username,
+            expiresAt: Date.now() + 3500,
+          };
+        } else {
+          delete current[payload.userId];
+        }
+        return { ...prev, [key]: current };
+      });
+    });
+
+    socket.on(RECEIPT_UPDATED_CHANNEL, (payload?: ReceiptUpdateEvent) => {
+      if (!payload || !Array.isArray(payload.messageIds)) {
+        return;
+      }
+
+      const uiKey =
+        payload.scope === "room"
+          ? `room:${payload.roomId ?? "general"}`
+          : `dm:${payload.recipientId ?? ""}`;
+      const idSet = new Set(payload.messageIds);
+
+      setMessagesByKey((prev) => {
+        const list = prev[uiKey];
+        if (!list) {
+          return prev;
+        }
+        let changed = false;
+        const updated = list.map((msg) => {
+          if (!idSet.has(msg.id)) {
+            return msg;
+          }
+          const nextStatus = upgradeReceipt(msg.receiptStatus, payload.status);
+          if (nextStatus === msg.receiptStatus) {
+            return msg;
+          }
+          changed = true;
+          return { ...msg, receiptStatus: nextStatus };
+        });
+        return changed ? { ...prev, [uiKey]: updated } : prev;
+      });
+    });
+
+    let rateLimitTimer: ReturnType<typeof setTimeout> | null = null;
+    socket.on(RATE_LIMITED_CHANNEL, (payload?: RateLimitEvent) => {
+      if (!payload?.error) {
+        return;
+      }
+      setRateLimitWarning(payload.error);
+      if (rateLimitTimer) {
+        clearTimeout(rateLimitTimer);
+      }
+      rateLimitTimer = setTimeout(() => {
+        setRateLimitWarning(null);
+      }, Math.max(payload.retryAfterMs || 4000, 3000));
     });
 
     return () => {
       controller.abort();
+      if (rateLimitTimer) {
+        clearTimeout(rateLimitTimer);
+      }
       socket.io.engine.off("upgrade", handleUpgrade);
       socket.removeAllListeners();
       socket.disconnect();
@@ -369,15 +713,68 @@ export function ChatRoom() {
     };
   }, [endpoint, reconnectSeq, session]);
 
-  const activeKey = getConversationKey(activeTarget);
-
+  const activeKey = getUiConversationKey(activeTarget);
   const visibleMessages = useMemo(
-    () => messages.filter((item) => item.conversationKey === activeKey),
-    [messages, activeKey]
+    () => messagesByKey[activeKey] ?? [],
+    [messagesByKey, activeKey]
   );
 
+  const activeTypingUsernames = useMemo(() => {
+    const map = typingByKey[activeKey];
+    if (!map) {
+      return [];
+    }
+    return Object.values(map).map((item) => item.username);
+  }, [typingByKey, activeKey]);
+
+  const handleLoadOlder = useCallback(() => {
+    if (!session) {
+      return;
+    }
+    const cursor = cursorByKey[activeKey];
+    if (!cursor || loadingOlderKey === activeKey) {
+      return;
+    }
+
+    const targetId =
+      activeTarget.type === "room" ? activeTarget.roomId : activeTarget.userId;
+    setLoadingOlderKey(activeKey);
+
+    void fetch(
+      `${endpoint}/conversations/${activeTarget.type}/${encodeURIComponent(targetId)}/messages?cursor=${encodeURIComponent(cursor)}&limit=30`,
+      {
+        headers: { Authorization: `Bearer ${session.token}` },
+      }
+    )
+      .then((res) =>
+        res.ok ? (res.json() as Promise<HistoryResponse>) : null
+      )
+      .then((data) => {
+        if (!data) {
+          return;
+        }
+        const older = data.messages.map((m) =>
+          historyToChatMessage(m, session.user.userId)
+        );
+        setMessagesByKey((prev) => {
+          const existing = prev[activeKey] ?? [];
+          const existingIds = new Set(existing.map((m) => m.id));
+          const uniqueOlder = older.filter((m) => !existingIds.has(m.id));
+          return {
+            ...prev,
+            [activeKey]: [...uniqueOlder, ...existing],
+          };
+        });
+        setCursorByKey((prev) => ({ ...prev, [activeKey]: data.nextCursor }));
+        setHasMoreByKey((prev) => ({ ...prev, [activeKey]: data.hasMore }));
+      })
+      .finally(() => {
+        setLoadingOlderKey((curr) => (curr === activeKey ? null : curr));
+      });
+  }, [activeKey, activeTarget, cursorByKey, endpoint, loadingOlderKey, session]);
+
   const handleSelectTarget = useCallback((nextTarget: ActiveTarget) => {
-    const key = getConversationKey(nextTarget);
+    const key = getUiConversationKey(nextTarget);
     if (nextTarget.type === "room") {
       customRoomsRef.current.add(nextTarget.roomId);
       socketRef.current?.emit(JOIN_ROOM_CHANNEL, { roomId: nextTarget.roomId });
@@ -426,6 +823,7 @@ export function ChatRoom() {
         SESSION_STORAGE_KEY,
         JSON.stringify(nextSession)
       );
+      loadedKeysRef.current.clear();
       setAuthError(null);
       setStatus("connecting");
       setErrorMessage(null);
@@ -438,9 +836,14 @@ export function ChatRoom() {
   const handleSignOut = useCallback(() => {
     window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
     customRoomsRef.current.clear();
+    loadedKeysRef.current.clear();
     setSession(null);
-    setMessages([]);
+    setMessagesByKey({});
+    setCursorByKey({});
+    setHasMoreByKey({});
+    setSourceByKey({});
     setUnreadByKey({});
+    setTypingByKey({});
     setDmPeers({});
     setPresence({ users: [], totalUsers: 0, totalSockets: 0 });
     setSocketId(null);
@@ -453,6 +856,7 @@ export function ChatRoom() {
   const handleSelectEndpoint = useCallback(
     (nextUrl: string) => {
       const normalized = normalizeServerUrl(nextUrl);
+      loadedKeysRef.current.clear();
       setStatus("connecting");
       setErrorMessage(null);
       setSocketId(null);
@@ -485,30 +889,123 @@ export function ChatRoom() {
   const handleSendMessage = useCallback(
     (text: string): boolean => {
       const socket = socketRef.current;
-      if (!socket || !socket.connected) {
+      if (!socket || !socket.connected || !session) {
         return false;
       }
 
+      const clientMsgId = crypto.randomUUID();
+      const targetKey = getUiConversationKey(activeTarget);
+
+      const optimistic: ChatMessage = {
+        id: clientMsgId,
+        clientMsgId,
+        conversationKey: targetKey,
+        scope: activeTarget.type,
+        message: text,
+        senderId: session.user.userId,
+        senderName: session.user.username,
+        createdAt: new Date().toISOString(),
+        port: 0,
+        isSelf: true,
+        receiptStatus: "sending",
+      };
+
+      setMessagesByKey((prev) => ({
+        ...prev,
+        [targetKey]: [...(prev[targetKey] ?? []), optimistic],
+      }));
+
+      const handleAck = (ack?: {
+        ok: boolean;
+        id?: string;
+        createdAt?: string;
+        error?: string;
+        rateLimited?: boolean;
+      }) => {
+        if (!ack?.ok || !ack.id) {
+          setMessagesByKey((prev) => ({
+            ...prev,
+            [targetKey]: (prev[targetKey] ?? []).filter(
+              (m) => m.id !== clientMsgId
+            ),
+          }));
+          if (ack?.error) {
+            setRateLimitWarning(ack.error);
+          }
+          return;
+        }
+        setMessagesByKey((prev) => {
+          const list = prev[targetKey] ?? [];
+          const hasCanonical = list.some((m) => m.id === ack.id);
+          if (hasCanonical) {
+            return {
+              ...prev,
+              [targetKey]: list
+                .filter((m) => m.id !== clientMsgId)
+                .map((m) =>
+                  m.id === ack.id
+                    ? {
+                        ...m,
+                        receiptStatus: upgradeReceipt(m.receiptStatus, "sent"),
+                      }
+                    : m
+                ),
+            };
+          }
+          return {
+            ...prev,
+            [targetKey]: list.map((m) =>
+              m.id === clientMsgId
+                ? {
+                    ...m,
+                    id: ack.id!,
+                    createdAt: ack.createdAt ?? m.createdAt,
+                    receiptStatus: upgradeReceipt(m.receiptStatus, "sent"),
+                  }
+                : m
+            ),
+          };
+        });
+      };
+
       if (activeTarget.type === "room") {
-        socket.emit(ROOM_MESSAGE_CHANNEL, {
-          roomId: activeTarget.roomId,
-          message: text,
-        });
+        socket.emit(
+          ROOM_MESSAGE_CHANNEL,
+          { roomId: activeTarget.roomId, message: text, clientMsgId },
+          handleAck
+        );
       } else {
-        socket.emit(DM_MESSAGE_CHANNEL, {
-          toUserId: activeTarget.userId,
-          message: text,
-        });
+        socket.emit(
+          DM_MESSAGE_CHANNEL,
+          { toUserId: activeTarget.userId, message: text, clientMsgId },
+          handleAck
+        );
       }
       return true;
+    },
+    [activeTarget, session]
+  );
+
+  const handleTypingChange = useCallback(
+    (isTyping: boolean) => {
+      const socket = socketRef.current;
+      if (!socket || !socket.connected) {
+        return;
+      }
+      socket.emit(TYPING_CHANNEL, {
+        scope: activeTarget.type,
+        targetId:
+          activeTarget.type === "room"
+            ? activeTarget.roomId
+            : activeTarget.userId,
+        isTyping,
+      });
     },
     [activeTarget]
   );
 
   const handleClearConversation = useCallback(() => {
-    setMessages((prev) =>
-      prev.filter((item) => item.conversationKey !== activeKey)
-    );
+    setMessagesByKey((prev) => ({ ...prev, [activeKey]: [] }));
   }, [activeKey]);
 
   if (isRestoringSession) {
@@ -536,6 +1033,7 @@ export function ChatRoom() {
   const isActiveDmOnline =
     activeTarget.type === "dm" &&
     presence.users.some((u) => u.userId === activeTarget.userId);
+  const historySource = sourceByKey[activeKey];
 
   return (
     <div className="relative flex h-dvh flex-col overflow-hidden bg-background text-foreground">
@@ -559,7 +1057,7 @@ export function ChatRoom() {
                   variant="secondary"
                   className="hidden font-mono text-[10px] sm:inline-flex"
                 >
-                  Rooms + 1:1 DMs
+                  Postgres + Redis Cache
                 </Badge>
               </div>
               <p className="hidden truncate text-xs text-muted-foreground sm:block">
@@ -692,9 +1190,6 @@ export function ChatRoom() {
                   >
                     {isActiveDmOnline ? "online" : "offline"}
                   </Badge>
-                  <span className="hidden truncate font-mono text-[11px] text-muted-foreground md:inline">
-                    · Private 1-to-1 DM
-                  </span>
                 </>
               ) : (
                 <>
@@ -702,10 +1197,27 @@ export function ChatRoom() {
                   <span className="truncate font-mono text-xs font-semibold sm:text-sm">
                     {activeTarget.roomId}
                   </span>
-                  <span className="hidden truncate font-mono text-[11px] text-muted-foreground md:inline">
-                    ({endpoint})
-                  </span>
                 </>
+              )}
+
+              {historySource && (
+                <Badge
+                  variant="outline"
+                  title="Initial history load source (cache-aside)"
+                  className={cn(
+                    "hidden gap-1 font-mono text-[10px] sm:inline-flex",
+                    historySource === "redis-cache"
+                      ? "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                      : "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300"
+                  )}
+                >
+                  {historySource === "redis-cache" ? (
+                    <Zap className="size-2.5" />
+                  ) : (
+                    <Database className="size-2.5" />
+                  )}
+                  {historySource}
+                </Badge>
               )}
             </div>
 
@@ -755,10 +1267,32 @@ export function ChatRoom() {
             </div>
           )}
 
+          {rateLimitWarning && (
+            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-800 sm:px-6 dark:text-amber-300">
+              <div className="flex min-w-0 items-center gap-2">
+                <AlertTriangle className="size-4 shrink-0" />
+                <p className="truncate">{rateLimitWarning}</p>
+              </div>
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                onClick={() => setRateLimitWarning(null)}
+                aria-label="Dismiss rate limit warning"
+              >
+                <X className="size-3.5" />
+              </Button>
+            </div>
+          )}
+
           <MessageList
             activeTarget={activeTarget}
             messages={visibleMessages}
             status={status}
+            hasMore={Boolean(hasMoreByKey[activeKey])}
+            isLoadingHistory={loadingHistoryKey === activeKey}
+            isLoadingOlder={loadingOlderKey === activeKey}
+            onLoadOlder={handleLoadOlder}
             onQuickSend={handleSendMessage}
           />
 
@@ -766,7 +1300,9 @@ export function ChatRoom() {
             status={status}
             endpoint={endpoint}
             activeTarget={activeTarget}
+            typingUsernames={activeTypingUsernames}
             onSendMessage={handleSendMessage}
+            onTypingChange={handleTypingChange}
           />
         </section>
       </main>

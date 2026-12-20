@@ -1,0 +1,70 @@
+import type { Redis } from "ioredis";
+
+export interface RateLimitResult {
+  allowed: boolean;
+  remaining: number;
+  retryAfterMs: number;
+}
+
+const SLIDING_WINDOW_LUA = `
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local member = ARGV[4]
+
+redis.call('ZREMRANGEBYSCORE', key, '-inf', now - window)
+local count = redis.call('ZCARD', key)
+
+if count >= limit then
+  local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+  local retryAfter = window
+  if oldest[2] then
+    retryAfter = math.max(1, (tonumber(oldest[2]) + window) - now)
+  end
+  return {0, 0, retryAfter}
+end
+
+redis.call('ZADD', key, now, member)
+redis.call('PEXPIRE', key, window)
+return {1, limit - count - 1, 0}
+`;
+
+/** Distributed Redis ZSET sliding-window rate limiter using an atomic Lua script. */
+export class RateLimitService {
+  private seq = 0;
+
+  constructor(private readonly redis: Redis) {}
+
+  async consume(
+    key: string,
+    limit: number,
+    windowMs: number
+  ): Promise<RateLimitResult> {
+    const now = Date.now();
+    this.seq = (this.seq + 1) % 1_000_000;
+    const member = `${now}:${this.seq}:${Math.random().toString(36).slice(2, 8)}`;
+
+    try {
+      const res = (await this.redis.eval(
+        SLIDING_WINDOW_LUA,
+        1,
+        `rl:${key}`,
+        now,
+        windowMs,
+        limit,
+        member
+      )) as [number, number, number];
+
+      return {
+        allowed: res[0] === 1,
+        remaining: Number(res[1] ?? 0),
+        retryAfterMs: Number(res[2] ?? 0),
+      };
+    } catch (err) {
+      // Fail open on transient Redis error so legitimate traffic isn't blocked
+      console.error("Rate limiter Redis error:", err);
+      return { allowed: true, remaining: limit, retryAfterMs: 0 };
+    }
+  }
+}

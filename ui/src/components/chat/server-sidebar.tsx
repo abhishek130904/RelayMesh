@@ -19,7 +19,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   SERVER_PRESETS,
-  getConversationKey,
+  getUiConversationKey,
   type ActiveTarget,
   type AuthUser,
   type ConnectionStatus,
@@ -87,7 +87,7 @@ export function ServerSidebar({
   const [customUrl, setCustomUrl] = useState(endpoint);
   const [newRoom, setNewRoom] = useState("");
   const statusMeta = getStatusMeta(status);
-  const activeKey = getConversationKey(activeTarget);
+  const activeKey = getUiConversationKey(activeTarget);
 
   const onlineById = new Map<string, OnlineUser>(
     presence.users.map((u) => [u.userId, u])
@@ -324,8 +324,11 @@ export function ServerSidebar({
               Cluster Node
             </h2>
           </div>
-          <span className="font-mono text-[11px] text-muted-foreground">
-            {transport ?? "—"}
+          <span
+            className="font-mono text-[11px] text-muted-foreground"
+            title={socketId ? `Socket ID: ${socketId}` : undefined}
+          >
+            {transport ? `${transport}${socketId ? ` · ${socketId.slice(0, 6)}` : ""}` : "—"}
           </span>
         </div>
 
@@ -383,7 +386,7 @@ export function ServerSidebar({
             )}
             <span className="truncate font-mono text-muted-foreground">
               {healthcheck.state === "ok"
-                ? `port ${healthcheck.port ?? "?"} · ${socketId ? socketId.slice(0, 8) : "—"}`
+                ? `:${healthcheck.port ?? "?"} · db:${healthcheck.postgres ?? "ok"} · redis:${healthcheck.redis ?? "ok"}`
                 : healthcheck.state === "checking"
                   ? "Checking…"
                   : healthcheck.detail || "Idle"}

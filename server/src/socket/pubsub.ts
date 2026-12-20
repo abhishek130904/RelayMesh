@@ -1,26 +1,40 @@
 import type { Redis } from "ioredis";
 import type { Server } from "socket.io";
 import { CHANNELS } from "../config/env.js";
+import type { ReceiptUpdateNotification } from "../services/message.service.js";
 import type { PresenceSnapshot } from "../services/presence.service.js";
 
 export interface PublishedRoomMessage {
   id: string;
+  conversationKey: string;
   scope: "room";
   roomId: string;
   message: string;
   userId: string;
   username: string;
   createdAt: string;
+  receiptStatus: "sent" | "delivered" | "read";
 }
 
 export interface PublishedDmMessage {
   id: string;
+  conversationKey: string;
   scope: "dm";
   fromUserId: string;
   fromUsername: string;
   toUserId: string;
   message: string;
   createdAt: string;
+  receiptStatus: "sent" | "delivered" | "read";
+}
+
+export interface PublishedTypingEvent {
+  scope: "room" | "dm";
+  roomId?: string;
+  toUserId?: string;
+  userId: string;
+  username: string;
+  isTyping: boolean;
 }
 
 /** Publishes presence snapshots to all server instances via Redis. */
@@ -50,6 +64,8 @@ export function registerPubSubRelay(
     CHANNELS.ROOMS_UPDATED,
     CHANNELS.ROOM_MESSAGE,
     CHANNELS.DM_MESSAGE,
+    CHANNELS.TYPING,
+    CHANNELS.RECEIPT_UPDATED,
   ];
 
   for (const channel of channels) {
@@ -99,6 +115,22 @@ export function registerPubSubRelay(
             .to(`user:${parsed.fromUserId}`)
             .emit(CHANNELS.DM_MESSAGE, payload);
         }
+        return;
+      }
+
+      if (channel === CHANNELS.TYPING) {
+        const parsed = JSON.parse(raw) as PublishedTypingEvent;
+        if (parsed.scope === "room" && parsed.roomId) {
+          io.to(`room:${parsed.roomId}`).emit(CHANNELS.TYPING, parsed);
+        } else if (parsed.scope === "dm" && parsed.toUserId) {
+          io.to(`user:${parsed.toUserId}`).emit(CHANNELS.TYPING, parsed);
+        }
+        return;
+      }
+
+      if (channel === CHANNELS.RECEIPT_UPDATED) {
+        const parsed = JSON.parse(raw) as ReceiptUpdateNotification;
+        io.to(`user:${parsed.senderId}`).emit(CHANNELS.RECEIPT_UPDATED, parsed);
         return;
       }
     } catch (err) {

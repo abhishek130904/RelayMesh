@@ -1,7 +1,17 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { ArrowDown, Lock, MessageSquareText, Sparkles } from "lucide-react";
+import {
+  ArrowDown,
+  Check,
+  CheckCheck,
+  Clock,
+  History,
+  Loader2,
+  Lock,
+  MessageSquareText,
+  Sparkles,
+} from "lucide-react";
 import { cn } from "cn";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -9,6 +19,7 @@ import type {
   ActiveTarget,
   ChatMessage,
   ConnectionStatus,
+  ReceiptStatus,
 } from "@/types/chat";
 import {
   formatFullDateTime,
@@ -20,18 +31,56 @@ interface MessageListProps {
   activeTarget: ActiveTarget;
   messages: ChatMessage[];
   status: ConnectionStatus;
+  hasMore: boolean;
+  isLoadingHistory: boolean;
+  isLoadingOlder: boolean;
+  onLoadOlder: () => void;
   onQuickSend: (text: string) => void;
+}
+
+function ReceiptBadge({ receiptStatus }: { receiptStatus: ReceiptStatus }) {
+  switch (receiptStatus) {
+    case "sending":
+      return (
+        <span title="Sending…" className="inline-flex items-center">
+          <Clock className="size-3 text-muted-foreground" />
+        </span>
+      );
+    case "sent":
+      return (
+        <span title="Saved & sent" className="inline-flex items-center">
+          <Check className="size-3 text-muted-foreground" />
+        </span>
+      );
+    case "delivered":
+      return (
+        <span title="Delivered" className="inline-flex items-center">
+          <CheckCheck className="size-3 text-muted-foreground" />
+        </span>
+      );
+    case "read":
+      return (
+        <span title="Read" className="inline-flex items-center">
+          <CheckCheck className="size-3 text-emerald-500" />
+        </span>
+      );
+  }
 }
 
 export function MessageList({
   activeTarget,
   messages,
   status,
+  hasMore,
+  isLoadingHistory,
+  isLoadingOlder,
+  onLoadOlder,
   onQuickSend,
 }: MessageListProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
+  const prevLengthRef = useRef(0);
   const [showJumpButton, setShowJumpButton] = useState(false);
 
   function handleScroll() {
@@ -47,10 +96,18 @@ export function MessageList({
   }
 
   useEffect(() => {
-    if (isNearBottomRef.current) {
+    const grew = messages.length > prevLengthRef.current;
+    prevLengthRef.current = messages.length;
+    if (grew && !isLoadingOlder && isNearBottomRef.current) {
       bottomRef.current?.scrollIntoView({ behavior: "smooth" });
     }
-  }, [messages.length, activeTarget]);
+  }, [messages.length, isLoadingOlder]);
+
+  useEffect(() => {
+    isNearBottomRef.current = true;
+    prevLengthRef.current = messages.length;
+    bottomRef.current?.scrollIntoView({ behavior: "auto" });
+  }, [activeTarget, messages.length]);
 
   function scrollToLatest() {
     isNearBottomRef.current = true;
@@ -62,11 +119,11 @@ export function MessageList({
     activeTarget.type === "dm"
       ? [
           `Hey ${activeTarget.username}!`,
-          "Testing 1-to-1 DM across nodes",
+          "Testing 1-to-1 DM with Postgres persistence",
         ]
       : [
           `Hello #${activeTarget.roomId}!`,
-          "Testing room-scoped Redis fan-out",
+          "Testing ULID + Redis hot cache",
         ];
 
   return (
@@ -76,7 +133,32 @@ export function MessageList({
         onScroll={handleScroll}
         className="h-full overflow-y-auto px-4 py-4 sm:px-6"
       >
-        {messages.length === 0 ? (
+        {hasMore && (
+          <div className="mb-4 flex justify-center">
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={isLoadingOlder}
+              onClick={onLoadOlder}
+              className="rounded-full text-xs"
+            >
+              {isLoadingOlder ? (
+                <Loader2 className="size-3 animate-spin" />
+              ) : (
+                <History className="size-3" />
+              )}
+              {isLoadingOlder ? "Loading older…" : "Load older messages"}
+            </Button>
+          </div>
+        )}
+
+        {isLoadingHistory && messages.length === 0 ? (
+          <div className="flex h-full min-h-[260px] flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
+            <Loader2 className="size-5 animate-spin" />
+            <span>Loading conversation history…</span>
+          </div>
+        ) : messages.length === 0 ? (
           <div className="flex h-full min-h-[260px] flex-col items-center justify-center text-center">
             <div className="mb-4 flex size-12 items-center justify-center rounded-2xl border border-border/80 bg-muted/60 text-primary shadow-xs">
               {activeTarget.type === "dm" ? (
@@ -92,8 +174,8 @@ export function MessageList({
             </h3>
             <p className="mt-1.5 max-w-md text-sm text-muted-foreground">
               {activeTarget.type === "dm"
-                ? `Messages here are routed exclusively to room user:${activeTarget.userId.slice(0, 8)}… and your own tabs—no other users in the cluster receive them.`
-                : `Messages here are broadcast via Redis only to sockets joined to room:${activeTarget.roomId}.`}
+                ? `Messages are saved to Postgres with ULIDs, cached in Redis, and delivered exclusively to ${activeTarget.username} and your tabs.`
+                : `Messages in #${activeTarget.roomId} are persisted to Postgres, cached in Redis, and broadcast to room members.`}
             </p>
             <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
               {starterPrompts.map((prompt) => (
@@ -148,21 +230,33 @@ export function MessageList({
                       : item.senderName}
                   </span>
                   <span aria-hidden="true">·</span>
-                  <Badge
-                    variant="outline"
-                    className={cn(
-                      "h-4 px-1.5 font-mono text-[10px]",
-                      getPortToneClasses(item.port)
-                    )}
-                  >
-                    :{item.port}
-                  </Badge>
+                  {item.port > 0 ? (
+                    <Badge
+                      variant="outline"
+                      className={cn(
+                        "h-4 px-1.5 font-mono text-[10px]",
+                        getPortToneClasses(item.port)
+                      )}
+                    >
+                      :{item.port}
+                    </Badge>
+                  ) : (
+                    <Badge
+                      variant="outline"
+                      className="h-4 px-1.5 font-mono text-[10px] text-muted-foreground"
+                    >
+                      saved
+                    </Badge>
+                  )}
                   <span
                     title={formatFullDateTime(item.createdAt)}
                     className="font-mono"
                   >
                     {formatMessageTime(item.createdAt)}
                   </span>
+                  {item.isSelf && (
+                    <ReceiptBadge receiptStatus={item.receiptStatus} />
+                  )}
                 </div>
               </li>
             ))}

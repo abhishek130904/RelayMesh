@@ -1,8 +1,30 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: relaychat-postgres
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=relaychat
+      - POSTGRES_PASSWORD=relaychat
+      - POSTGRES_DB=relaychat
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U relaychat -d relaychat"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   chat-app-1:
+    image: relaychat-server:latest
     build:
       context: .
       dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
       - "3001:3001"
     environment:
@@ -10,11 +32,16 @@ services:
       - CORS_ORIGIN=${CORS_ORIGIN:-http://localhost:3000}
       - UPSTASH_REDIS_REST_URL=${UPSTASH_REDIS_REST_URL}
       - JWT_SECRET=${JWT_SECRET:-dev-local-jwt-secret-change-in-prod}
+      - DATABASE_URL=${CLOUD_DATABASE_URL:-postgres://relaychat:relaychat@postgres:5432/relaychat}
 
   chat-app-2:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: relaychat-server:latest
+    pull_policy: never
+    depends_on:
+      postgres:
+        condition: service_healthy
+      chat-app-1:
+        condition: service_started
     ports:
       - "4000:4000"
     environment:
@@ -22,11 +49,16 @@ services:
       - CORS_ORIGIN=${CORS_ORIGIN:-http://localhost:3000}
       - UPSTASH_REDIS_REST_URL=${UPSTASH_REDIS_REST_URL}
       - JWT_SECRET=${JWT_SECRET:-dev-local-jwt-secret-change-in-prod}
+      - DATABASE_URL=${CLOUD_DATABASE_URL:-postgres://relaychat:relaychat@postgres:5432/relaychat}
 
   chat-app-3:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: relaychat-server:latest
+    pull_policy: never
+    depends_on:
+      postgres:
+        condition: service_healthy
+      chat-app-1:
+        condition: service_started
     ports:
       - "5000:5000"
     environment:
@@ -34,6 +66,7 @@ services:
       - CORS_ORIGIN=${CORS_ORIGIN:-http://localhost:3000}
       - UPSTASH_REDIS_REST_URL=${UPSTASH_REDIS_REST_URL}
       - JWT_SECRET=${JWT_SECRET:-dev-local-jwt-secret-change-in-prod}
+      - DATABASE_URL=${CLOUD_DATABASE_URL:-postgres://relaychat:relaychat@postgres:5432/relaychat}
 
   caddy:
     image: caddy/caddy:2.7.3-alpine
@@ -52,5 +85,6 @@ services:
       - caddy_config:/config
 
 volumes:
+  postgres_data:
   caddy_data:
   caddy_config:

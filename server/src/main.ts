@@ -6,7 +6,7 @@ import { publishPresence } from "./socket/pubsub.js";
 
 async function main() {
   const config = loadConfig();
-  const { app, redis, presence } = await buildServer(config);
+  const { app, redis, db, presence } = await buildServer(config);
 
   const heartbeatTimer = setInterval(async () => {
     try {
@@ -40,6 +40,7 @@ async function main() {
 
       await app.close();
       await redis.close();
+      await db.end();
     });
 
     console.log(`Server started at http://${config.host}:${config.port}`);

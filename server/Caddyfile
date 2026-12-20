@@ -6,5 +6,8 @@
 :80 {
     reverse_proxy chat-app-1:3001 chat-app-2:4000 chat-app-3:5000 {
         lb_policy ip_hash
+        health_uri /healthcheck
+        health_interval 10s
+        health_timeout 3s
     }
 }
