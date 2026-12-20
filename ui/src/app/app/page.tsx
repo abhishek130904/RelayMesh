@@ -1,5 +1,5 @@
-import { ChatRoom } from "@/components/chat/chat-room";
+import { WorkspaceShell } from "@/components/chat/workspace-shell";
 
 export default function WorkspacePage() {
-  return <ChatRoom />;
+  return <WorkspaceShell />;
 }

@@ -34,7 +34,7 @@ export function DetailsPanel({
   return (
     <aside
       aria-label="Conversation details"
-      className="flex h-full w-72 shrink-0 flex-col border-l border-border bg-sidebar"
+      className="flex h-full w-72 max-w-[85vw] shrink-0 flex-col border-l border-border bg-sidebar max-md:fixed max-md:inset-y-12 max-md:right-0 max-md:z-30 max-md:shadow-md"
     >
       <div className="flex h-12 shrink-0 items-center justify-between border-b border-border px-4">
         <h2 className="text-[13px] font-semibold">Details</h2>
