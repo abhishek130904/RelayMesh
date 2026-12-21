@@ -31,7 +31,6 @@ import {
   apiFetch,
   apiFetchRaw,
   getAccessToken,
-  getApiBaseUrl,
   normalizeServerUrl,
   setApiBaseUrl,
 } from "@/lib/api";
@@ -984,7 +983,7 @@ export function ChatRoom({
 
   const bridge = useMemo<ArchitectureBridgeProps>(
     () => ({
-      endpoint: getApiBaseUrl() || endpoint,
+      endpoint,
       status,
       transport,
       socketId,

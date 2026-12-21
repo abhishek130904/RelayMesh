@@ -30,7 +30,14 @@ export function normalizeServerUrl(raw?: string | null): string {
   return `http://${trimmed}`;
 }
 
+export function isSameOriginApi(): boolean {
+  return (process.env.NEXT_PUBLIC_API_URL ?? "").trim().toLowerCase() === "same-origin";
+}
+
 function getDefaultApiUrl(): string {
+  if (isSameOriginApi()) {
+    return "";
+  }
   return normalizeServerUrl(process.env.NEXT_PUBLIC_SOCKET_URL || "http://localhost");
 }
 
@@ -45,6 +52,10 @@ export function getApiBaseUrl(): string {
 }
 
 export function setApiBaseUrl(url: string): void {
+  if (isSameOriginApi()) {
+    apiBaseUrl = "";
+    return;
+  }
   apiBaseUrl = normalizeServerUrl(url);
 }
 

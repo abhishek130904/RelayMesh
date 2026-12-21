@@ -345,7 +345,7 @@ sequenceDiagram
 - Load script: [`server/scripts/load-test.mjs`](server/scripts/load-test.mjs) (Node `fetch` + `perf_hooks` worker pool).
   - Benchmarks `GET /healthcheck` (200 requests, concurrency 25).
   - Creates one guest session (`POST /auth/guest`), warms `room:general` cache once, then benchmarks `GET /conversations/room/general/messages?limit=30` (150 requests, concurrency 20).
-- Machine specs: `TODO: fill in CPU, RAM, OS, Docker Desktop allocation`
+- Machine specs: 13th Gen Intel Core i7-13620H, 15.6 GB RAM, Windows 11 Home Single Language (Docker Desktop: 16 CPUs, 7.6 GiB RAM)
 - Run command (with Docker stack up):
 
 ```bash
@@ -364,9 +364,9 @@ All numbers below will come from a single machine running all containers (Caddy,
 | Concurrent WebSocket connections held | TBD | TBD | TBD | TBD | TBD | TBD | No script in repo yet (`TODO: add WS soak script`) |
 | Cross-node message latency (Node 1 -> Node 3) | TBD | TBD | TBD | TBD | TBD | TBD | No script in repo yet (`TODO: add WS latency script`) |
 | Messages per second across cluster | TBD | TBD | TBD | TBD | TBD | TBD | No script in repo yet |
-| History read throughput (warm Redis cache) | 20 | 150 | TBD | TBD | TBD | TBD | `cd server && pnpm loadtest` |
+| History read throughput (warm Redis cache) | 20 | 150 | 1427.1 req/s (150/150 hits, 0 failed) | 12.98 | 16.3 | 16.87 | `cd server && pnpm loadtest` |
 | History read throughput (cold Postgres miss) | TBD | TBD | TBD | TBD | TBD | TBD | No cold-cache flag in `load-test.mjs` yet |
-| `GET /healthcheck` (Caddy, 3 nodes) | 25 | 200 | TBD | TBD | TBD | TBD | `cd server && pnpm loadtest` |
+| `GET /healthcheck` (Caddy, 3 nodes) | 25 | 200 | 1255.7 req/s (0 failed) | 10.6 | 53.25 | 64.03 | `cd server && pnpm loadtest` |
 | Failover recovery time after killing active node | 1 | TBD | TBD | TBD | TBD | TBD | Stop active container while connected to `:80` |
 
 ## Getting Started
@@ -489,7 +489,6 @@ To log in: open `http://localhost:3000`, choose **Create account** (username 3�
 ```text
 .
 ├── README.md
-├── cmd.md                          # Early setup notes
 ├── server/
 │   ├── Caddyfile                   # Reverse proxy config (ip_hash + /healthcheck)
 │   ├── Dockerfile                  # Two-stage Node 22 Alpine build with pnpm cache mount
