@@ -1,0 +1,192 @@
+# Production single-VM Docker Compose stack (e.g., Oracle Cloud Always Free A1.Flex).
+# Run from repo root:
+#   cp .env.prod.example .env.prod   (fill in freshly generated secrets!)
+#   docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --build
+#
+# Only Caddy binds public ports (80/443). Postgres, Redis, MinIO, app nodes, and UI stay internal.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: relaychat-postgres
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-relaychat}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.prod}
+      - POSTGRES_DB=${POSTGRES_DB:-relaychat}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-relaychat} -d $${POSTGRES_DB:-relaychat}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: relaychat-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env.prod}"]
+    environment:
+      - REDISCLI_AUTH=${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env.prod}
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    container_name: relaychat-minio
+    restart: unless-stopped
+    user: "0"
+    command: server /data --console-address ":9001"
+    environment:
+      - MINIO_ROOT_USER=${S3_ACCESS_KEY_ID:?Set S3_ACCESS_KEY_ID in .env.prod}
+      - MINIO_ROOT_PASSWORD=${S3_SECRET_ACCESS_KEY:?Set S3_SECRET_ACCESS_KEY in .env.prod}
+      - MINIO_API_CORS_ALLOW_ORIGIN=https://${APP_DOMAIN:?Set APP_DOMAIN in .env.prod}
+    volumes:
+      - minio_data:/data
+    # Distroless image has no shell/curl/mc; app nodes retry bucket initialization via ensureS3Bucket().
+
+  chat-app-1:
+    image: relaychat-server:prod
+    restart: unless-stopped
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    environment: &server_env
+      NODE_ENV: production
+      PORT: "3001"
+      HOST: "0.0.0.0"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      CORS_ORIGIN: https://${APP_DOMAIN:?Set APP_DOMAIN in .env.prod}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env.prod}@redis:6379
+      DATABASE_URL: postgres://${POSTGRES_USER:-relaychat}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.prod}@postgres:5432/${POSTGRES_DB:-relaychat}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env.prod}
+      COOKIE_SECURE: "true"
+      COOKIE_SAMESITE: "lax"
+      COOKIE_DOMAIN: ""
+      S3_ENDPOINT: https://${STORAGE_DOMAIN:?Set STORAGE_DOMAIN in .env.prod}
+      S3_INTERNAL_ENDPOINT: http://minio:9000
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_BUCKET: ${S3_BUCKET:-relaychat-media}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?Set S3_ACCESS_KEY_ID in .env.prod}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?Set S3_SECRET_ACCESS_KEY in .env.prod}
+      S3_PUBLIC_URL: https://${STORAGE_DOMAIN:?Set STORAGE_DOMAIN in .env.prod}/${S3_BUCKET:-relaychat-media}
+      S3_AUTO_CREATE_BUCKET: ${S3_AUTO_CREATE_BUCKET:-true}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + process.env.PORT + '/healthcheck').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  chat-app-2:
+    image: relaychat-server:prod
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+      chat-app-1:
+        condition: service_healthy
+    environment:
+      <<: *server_env
+      PORT: "4000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + process.env.PORT + '/healthcheck').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  chat-app-3:
+    image: relaychat-server:prod
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+      chat-app-1:
+        condition: service_healthy
+    environment:
+      <<: *server_env
+      PORT: "5000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + process.env.PORT + '/healthcheck').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  ui:
+    image: relaychat-ui:prod
+    restart: unless-stopped
+    build:
+      context: ./ui
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_SOCKET_URL: https://${APP_DOMAIN:?Set APP_DOMAIN in .env.prod}
+        NEXT_PUBLIC_REPO_URL: ${NEXT_PUBLIC_REPO_URL:-https://github.com/abhishek130904/RelayMesh}
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - HOSTNAME=0.0.0.0
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  caddy:
+    image: caddy/caddy:2.7.3-alpine
+    container_name: relaychat-caddy
+    restart: unless-stopped
+    depends_on:
+      chat-app-1:
+        condition: service_healthy
+      chat-app-2:
+        condition: service_healthy
+      chat-app-3:
+        condition: service_healthy
+      ui:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      - APP_DOMAIN=${APP_DOMAIN:?Set APP_DOMAIN in .env.prod}
+      - STORAGE_DOMAIN=${STORAGE_DOMAIN:?Set STORAGE_DOMAIN in .env.prod}
+    volumes:
+      - ./Caddyfile.prod:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  postgres_data:
+  redis_data:
+  minio_data:
+  caddy_data:
+  caddy_config:

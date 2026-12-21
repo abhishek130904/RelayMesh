@@ -1,0 +1,29 @@
+# Production Caddyfile — automatic HTTPS via Let's Encrypt.
+# UI and API share one origin (APP_DOMAIN) so SameSite=Lax Secure cookies work everywhere
+# without cross-site cookie blocking or Path=/auth mismatch.
+# Presigned uploads & image GETs use STORAGE_DOMAIN over HTTPS (no mixed content).
+
+{$APP_DOMAIN} {
+    encode gzip
+
+    @backend path /auth/* /conversations /conversations/* /users /users/* /uploads/* /healthcheck /socket.io/*
+    handle @backend {
+        reverse_proxy chat-app-1:3001 chat-app-2:4000 chat-app-3:5000 {
+            lb_policy ip_hash
+            lb_try_duration 3s
+            fail_duration 15s
+            max_fails 1
+            health_uri /healthcheck
+            health_interval 10s
+            health_timeout 3s
+        }
+    }
+
+    handle {
+        reverse_proxy ui:3000
+    }
+}
+
+{$STORAGE_DOMAIN} {
+    reverse_proxy minio:9000
+}
